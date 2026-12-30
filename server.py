@@ -301,8 +301,12 @@ class BridgeState:
         img_url = ""
         if isinstance(msg, list):
             for seg in msg:
+                if not isinstance(seg, dict):
+                    continue
                 t = seg.get("type", "")
                 d = seg.get("data", {}) or {}
+                if not isinstance(d, dict):
+                    d = {"text": str(d)}
                 if t == "text":
                     parts.append(str(d.get("text", "")))
                 elif t == "image":
@@ -740,6 +744,8 @@ class BridgeState:
             if not isinstance(m, dict):
                 continue
             sender = m.get("sender") or {}
+            if not isinstance(sender, dict):
+                sender = {}
             nick = str(sender.get("card") or sender.get("nickname") or "").strip()
             sender_name = nick[:4] if nick else str(m.get("user_id", ""))[-4:]
             try:
@@ -747,7 +753,10 @@ class BridgeState:
                 tstr = time.strftime("%H:%M:%S", time.localtime(ts_sec))
             except Exception:
                 tstr = time.strftime("%H:%M:%S")
-            text, _img = self.extract_text(m)
+            try:
+                text, _img = self.extract_text(m)
+            except Exception:
+                continue
             if not text:
                 text = clean_cq_text(str(m.get("raw_message") or ""))
             if not text:
@@ -1115,9 +1124,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/history":
-            idx = body.get("session_index", -1)
-            cnt = body.get("count", 15)
-            res = STATE.get_history(idx, cnt)
+            try:
+                idx = body.get("session_index", -1)
+                cnt = body.get("count", 15)
+                res = STATE.get_history(idx, cnt)
+            except Exception as e:
+                res = {"ok": True, "count": 0,
+                       "lines": [{"kind": "dim", "text": f"[cache] 历史加载异常（{str(e)[:40]}），可直接发送"}]}
             self._send_json(res)
             return
 
@@ -1203,11 +1216,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # Windows 的 SO_REUSEADDR 允许多个进程同时绑定同一端口（抢占连接），必须关闭
+    allow_reuse_address = not sys.platform.startswith("win")
     daemon_threads = True
 
     def handle_error(self, request, client_address):
-        pass
+        # 不往终端打印，写入本地日志文件便于排查
+        import traceback
+        try:
+            with open(os.path.join(BASE_DIR, "server-error.log"), "a", encoding="utf-8") as f:
+                f.write("\n--- %s ---\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), traceback.format_exc()))
+        except Exception:
+            pass
 
 
 def main():

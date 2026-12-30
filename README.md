@@ -1,153 +1,247 @@
-# fish-man · 摸鱼终端 🐟
+# fish-man · 摸鱼终端
 
-> 把 QQ 聊天伪装成 **SQL 查询 / 下载进度 / 报错堆栈 / Vite WebSocket 帧 / pytest 测试** 数据流 —— 没有头像、没有气泡、没有群名，群友昵称保留前 4 个字、统一普通白字，聊天只在有消息进出时前后穿插假数据，平时屏幕保持静止。
+> 把 QQ 群聊与私聊伪装成 **真实终端日志流** —— 没有头像、没有气泡、没有聊天气泡框；群友昵称只显示前 4 个字、正文一律普通白字，消息之间穿插按真实频次加权的服务器日志（INFO 白/灰为主，WARN 黄少量，ERROR 红极少）。
 
-**English TL;DR:** `fish-man` disguises QQ chat as realistic developer data streams (SQL rows, dependency downloads, stack traces, Vite HMR WebSocket frames, pytest). Chat lines appear in plain white with 4-char nicknames, interleaved with brief context lines **only when messages arrive** (no idle spam). Includes login & contact-directory sync (groups + friends), a searchable session manager, native **VS Code terminal TUI**, fake-terminal **boss key**, and hex blind-typing. Powered by NapCat (OneBot 11), pure Python stdlib — **zero pip dependencies**.
-
-## 🖼️ 界面预览
-
-**1. SQL 查询场景（4 字昵称白字 + 前后穿插 SQL 上下文，无消息时静止）**
-
-![SQL 查询场景](docs/screenshot-sql.png)
-
-**2. 会话与登录管理面板（登录/扫码、同步群聊与私聊列表、搜索切换）**
-
-![会话与登录管理](docs/screenshot-manager.png)
-
-**3. 依赖下载场景（聊天嵌入下载任务 `note` 字段，穿插在分块校验日志之间）**
-
-![下载场景](docs/screenshot-download.png)
+**English TL;DR:** `fish-man` disguises QQ chat (via NapCat OneBot 11) as realistic developer terminal logs. Chat bodies stay plain white with 4-character nicknames, interleaved with weighted real-format logs (mostly plain/gray INFO and HTTP access logs, occasional green OK, sparse yellow WARN, very rare red ERROR with dim stack frames). Historical messages are diluted with the same logs when fetched. Includes a **Tab session manager** with **unread badges and unread-first sorting**, auto history loading, **QR login inside the terminal** with **auto quick-login on next launch**, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-brightgreen.svg)
 ![VS Code](https://img.shields.io/badge/VS%20Code-integrated%20terminal%20TUI-blueviolet.svg)
 
+- **详细操作手册与排障**：[`docs/USAGE.md`](docs/USAGE.md)
+- **可直接贴进 VS Code 代码顶部的老板键速查注释**：[`docs/boss-keys-comment.txt`](docs/boss-keys-comment.txt)
+
 ---
 
+## 🖼️ 界面预览
 
-## ✨ 两种运行方式（推荐 TUI）
+**1. 日志数据流（4 字昵称白字嵌入数据行，穿插真实服务日志）**
 
-### 方式 1：直接跑在 VS Code 下方的「终端」面板（最像真终端）
+![日志流场景](docs/screenshot-sql.png)
 
-1. 启动 NapCatQQ（见下方配置），也可以先不接 QQ 直接试玩。
-2. 在 VS Code 底部「终端」面板右上角点 **`+` 新建一个终端**（不会打断你正在跑的 `npm run dev`）。
-3. 运行：
-   ```bash
-   python "C:\code\work\龙舌兰日落\fish-man\tui.py"
-   ```
-   （或者在项目目录双击 `start-tui.bat`）
-4. 程序启动后自动使用你当前终端的路径作为提示符（例如 `PS C:\code\work\DCR\frontend>`），若后端 `server.py` 没启动会自动用无窗口方式静默拉起。退出按 `Ctrl+C`，退出后终端留一屏干净的 `48 passed` 摘要。
+**2. 会话与登录管理（群聊/私聊列表、未读角标、搜索切换）**
 
-特点：
-- **真终端字符渲染**：没有 HTML 网页感，中文输入法整段上屏正常支持，支持 ←/→ 移动光标、Home/End 编辑长消息。
-- **行宽截断 + ANSI 滚动区**：日志只在上方滚动区滚动，底部输入行固定不动。
+![会话与登录管理](docs/screenshot-manager.png)
 
-### 方式 2：网页 / VS Code 内嵌标签页
+**3. 其他嵌入载体示例（聊天嵌入数据字段混在日志间）**
 
-- 双击 `start-moyu.bat` 启动后端，浏览器访问 `http://127.0.0.1:8765`。
-- 或运行 `install-vscode.bat` 安装免打包扩展，`Ctrl+Shift+P` → `Run pytest tests (Verbose)` 在编辑器标签页里打开（标签名 `test_order.py — pytest`）。
+![数据字段示例](docs/screenshot-download.png)
 
-## 🎭 五种数据交互场景（让聊天成为数据本身）
+---
 
-用 `/scene [名字]` 或 `F9` 切换场景。不只是背景假日志不同，**聊天消息的伪装载体也会跟着变**：
+## 🚀 快速开始（推荐：直接在 VS Code 下方终端运行）
 
-| 场景指令 | 背景剧本（连贯小剧场） | 聊天消息伪装成 |
+### 1. 启动 TUI
+
+在 VS Code 底部「终端」面板点 **`+` 新建一个终端**（不影响你正在跑的 `npm run dev` / `pytest`），执行：
+
+```bash
+python "C:\code\work\龙舌兰日落\fish-man\tui.py"
+```
+
+（克隆仓库到任意目录后，也可以进入项目目录运行 `python tui.py`。）
+
+- 后端 `server.py` 没启动时，会自动以**无窗口独立进程**方式静默拉起（`127.0.0.1:8765`）。
+- NapCat 未启动时会自动拉起，并关闭了 NapCat 多进程模式（单进程运行，**不会弹出额外空终端窗口**）。
+- 按 `Ctrl+C` 退出 TUI，终端留下一屏干净的 `48 passed` 测试摘要。
+
+### 2. 登录 QQ（自动记忆上次账号）
+
+- **已经登录过的 QQ**：启动后会自动尝试免扫码恢复（NapCat `SetQuickLogin`），直到登录凭证过期，无需重新扫码。
+- **首次登录 / 凭证过期**：在 TUI 输入 **`/qr`** 回车：
+  - 会先尝试免扫码恢复上次账号；
+  - 失败后直接在当前**终端里画出黑白二维码**（不弹浏览器、不弹看图软件）。
+  - 手机 QQ 扫码确认后自动检测登录并同步群/好友列表，随后自动切回聊天界面。
+  - `R` 换一张新码，`Esc` 退出扫码界面；`/qr force` 强制跳过免扫码直接出新码（用于换号）。
+
+### 3. 选群 / 私聊，开始摸鱼
+
+1. 按 **`Tab`** 打开会话管理器（所有群聊和好友都在这里，按**未读优先**排序）。
+2. 直接打字搜群名关键词，或按 **`↑` / `↓`**（选择器内 `Tab` 下移、`Shift+Tab` 上移）移动，回车进入。
+3. 进入后自动拉取最近 **15 条历史消息**（已被日志稀释穿插）；直接打字 + 回车即可发消息。
+
+---
+
+## 📜 真实日志穿插：颜色与级别权级
+
+穿插内容是**各种格式的终端日志**，绝不出现源代码：
+
+- **日志格式库**：Spring/Java `DispatcherServlet` 请求日志与 Mapper SQL 参数、uvicorn / FastAPI 访问日志、nginx combined 访问日志、Python 服务 INFO/DEBUG、MySQL 连接池与 Redis 命中日志、Kafka consumer poll 批处理、定时任务调度日志、`pytest PASSED` 测试行，以及少量 WARN（慢查询、熔断、上游重试）和偶发 ERROR（带灰色栈帧的短异常堆栈）。
+- **连贯性**：时间戳单调微递增；同一 traceId 的 INFO 与 DEBUG 行共享同一个处理线程；报错时多行栈帧颜色一致自然。
+- **颜色按真实使用频次加权**，只保留 5 种常用颜色：
+
+| 颜色（`kind`） | 对应内容 | 大致出现频次 |
 |---|---|---|
-| `/scene sql` | SQL 查询语句、连接池检出、慢查询告警、结果集行 | 查询结果里的 JSON 记录：`{ "id": 65213, "src": "sql_builder", "remark": "聊天内容", "code": 200 }` |
-| `/scene download` | pip/wheel/模型权重持续下载（进度条、速度、ETA 逐行推进、sha256 校验） | 并发下载任务的进度注释：`worker=order_core  pct=65% \| note=...` |
-| `/scene error` | Python Traceback 堆栈、Vite Vue 模板报错、502/500 网关错误、限流告警 | 异常中间件打印的请求体参数：`body="..."` |
-| `/scene vite` | Vite HMR 热更新（贴合 Vue/TS 项目）、资源打包体积清单 | WebSocket 自定义数据帧：`[ws:5173] ← custom frame from=... data="..."` |
-| `/scene pytest` | 测试用例通过、覆盖率报告 | `[INFO] [昵称前4字] 聊天内容` |
+| `plain` 普通白（终端默认色） | INFO 业务日志、200/201/304 访问日志、普通 SQL/缓存日志、聊天正文 | 约 50% ~ 55%（绝对主力） |
+| `dim` 灰 | DEBUG 诊断日志、连接池/参数细节、异常堆栈的 `at ...` 帧 | 约 25% ~ 30% |
+| `yellow` 黄 | WARN：慢查询、上游超时重试、熔断半开 | 约 7%（少量） |
+| `green` 绿 | 200 OK 部分访问日志、任务完成 `OK`、pytest `PASSED` | 约 8% ~ 10% |
+| `red` 红 | ERROR 主异常行（栈帧为灰字，不整屏爆红） | 约 3% ~ 4%（偶发） |
 
-> 发言人显示**群名片/昵称的前 4 个字**（如 `产品经理`），所有聊天正文统一使用普通白字（无颜色），靠名字区分不同群友。想关掉穿插上下文可在 `config.json` 设 `context_lines: false`。
-> 图片、表情、语音、卡片一律只显示 `[图片]` 等文本占位（网页版 CSP 禁掉 `img-src`），想看图用 `/img` 把链接复制到剪贴板。
+> 聊天正文本身（`format_chat`）永远是**普通白字**，发言人显示群名片/昵称的**前 4 个字**（如 `产品经理`），自己发言带 `[me]` / `me:` 标记。
+> 平时**不自动刷屏**：只有收到群友消息或你发送消息时才穿插日志；想开启空闲背景流可用 `/auto` 开关。
+> 图片、表情、语音、卡片只显示 `[图片]`、`[表情]` 等文本占位；网页版想看原图可用 `/img` 复制图片链接。
 
+## 🧾 历史消息自动加载与日志稀释
 
-## 🆕 v0.3 更新：按需穿插上下文 + 登录与会话管理
+- 通过 **`Tab` 回车**、**`F2`/`F3`**、**`/g`**、**`/p`**、**`/u`** 进入或切换任何群聊/私聊时，自动拉取最近 **15 条**历史消息。
+- 拉取的历史**同样被上述真实日志稀释**（每条消息之间穿插 2~4 行日志，首尾也有日志包裹），不会整屏白字扎堆；历史不会回写进实时消息队列造成重复滚动。
+- 手动指令：**`/history [条数]`**（默认 15，最大 50），别名 `/back`。
+- 提示：NapCat 拉历史依赖其本地缓存或 QQ 漫游接口。某些长期未在 NapCat 端活跃的群可能返回“历史暂未同步”，此时直接发一条消息即可正常收发，或换其他群测试。
 
-- **屏幕不再自动乱跳**：默认关闭空闲背景流，只有**有真实消息进出时**，才在对话前后穿插 1~2 行贴合当前场景的假数据（如 SQL 语句 + 查询耗时），将对话穿插在数据流中间。想手动开背景流可用 `/auto` 开关。
-- **保留群友昵称（限前 4 个字）**：发言人显示群名片/昵称的前 4 个字符（如 `产品经理`），统一普通白字。
-- **登录与会话管理**：
-  - `/login`：检查 NapCat 登录状态，自动拉取并缓存你的**全部群聊列表**和**好友列表**；未登录时输 `/webui` 在浏览器打开 NapCat 扫码登录页（默认 `http://127.0.0.1:6099`）。
-  - **TUI 全屏会话管理器**：按 **`Tab`** 或输入 **`/ls`** 打开 —— 直接打字过滤群名/好友昵称，↑↓ 移动、回车进入、`Ctrl+R` 同步通讯录、`Esc`/`Tab` 关闭。未读消息数实时显示在列表里。
-  - **网页版管理抽屉**：按 `F9` 或 `/win` 打开右侧管理面板，支持「当前窗口 / 群聊 / 私聊」三个页签、搜索、点选添加、移除会话和未读角标。面板打开时 `Esc` 优先关闭面板。
-  - **按群名关键词发送**：无需记群号，输入 `/g 摸鱼 今晚去哪` 即可自动匹配群名含“摸鱼”的群并发送（`/p 老王 ...` 同理）。已添加的会话自动持久化到 `config.json`。
+## 🗂️ Tab 会话管理器与未读排序
+
+按 **`Tab`** 或 **`/ls`** 打开：
+
+- **未读优先排序**：有未读消息的会话排在最前面（未读数多的更靠前，未读数相同按最新消息时间排序）；无未读的会话排在后面。
+- **未读展示**：未读行以**黄色高亮**显示 `[未读N]` 和最后一条消息摘要（`发送人:内容预览`），顶部状态栏统计当前未读会话总数；打开选择器时新消息进来也会实时刷新重排，光标尽量停留在当前选中项不乱跳。
+- **自动已读**：正在正常聊天界面查看的当前会话不会累计未读；进入会话并拉取历史后，该会话未读自动清零。
+- 选择器按键：`↑`/`↓` 移动，打字筛选群名/昵称/消息摘要，`Enter` 进入，`Ctrl+R` 重新登录并同步通讯录，`Esc` 返回（正常聊天界面 `Esc` 是老板键）。
+
+---
 
 ## 🛡️ 老板键与快捷键速查
 
-仓库里附带了一份**可以直接贴进 VS Code 代码顶部的 `//` 注释版速查表**：[`docs/boss-keys-comment.txt`](docs/boss-keys-comment.txt)（也可以复制到 `.vue` / `.ts` 文件顶部当普通开发注释）。
+### 老板警戒态（假 CMD）
 
-### 终端 TUI 版（`tui.py`）
-
-| 按键 / 指令 | 效果 |
+| 操作 | 效果 |
 |---|---|
-| `Esc` | **老板警戒态**：清掉聊天，显示 pytest 报错栈 + 假终端。敲 `dir`/`ls`、`git status`、`git log`、`pytest`、`cls` 等只回**假命令输出**（中文瞎敲也只回“不是内部或外部命令”），绝不发 QQ。再按 Esc 不会退出！ |
-| 输入 `moyu` 回车 / `Ctrl+\` | 解除警戒态（暗号在 `config.json` 可改，不回显；`Ctrl+\` 为备用硬解除） |
-| `Ctrl+\`（平时） | 一键清屏阅后即焚（同步清后端内存消息） |
-| `F7` / `/blind` | **盲打模式**：输入内容在屏幕上显示为十六进制数据块（`e4 bb 8a...`），原文绝不上屏 |
-| `F4` / `/clear` | 清屏并清后端缓存 |
-| `F8` / `/tail` | 只读高速假日志流（隐藏输入行；在 VS Code 里 `F8` 可能被“下一个问题”拦截，此时用 `/tail`） |
-| `F9` / `/scene` | 切换下一个场景，或 `/scene sql` 指定场景 |
-| `F2` / `F3`（或 `/next` `/prev`） | 切换下一个 / 上一个会话（屏幕只显示假测试文件路径） |
-| `/g 群号 [消息]` / `/p QQ号 [消息]` | 切换群/私聊并可选直接发送 |
-| `/u 序号` | 切到指定序号会话 |
-| `/back [条数]` | 找回当前会话最近 N 条（默认 15） |
-| `/demo` | 本地模拟群友对话（不用连 QQ 试玩所有功能） |
-| `Ctrl+C` | 退出 TUI，终端留下一屏干净的 `48 passed` |
+| **`Esc`** | 立即进入警戒态：清掉所有聊天，显示 `test_refund_callback` pytest 报错栈，底部变成白色 `C:\当前路径>` 假 CMD 提示符。再按 `Esc` 不会退出（防手滑） |
+| 警戒态敲命令回车 | 只回假命令输出（支持 `dir`/`ls`、`cd`、`git status`、`git log`、`pytest`、`cls`/`clear`、`ver`、`whoami`、`help` 等），绝不发 QQ |
+| 警戒态输 `help` 或 `/help` | 显示仿真 Windows CMD 命令帮助列表（注意不是聊天指令帮助） |
+| **`exit` 或暗号 `moyu` 或 `Ctrl+\`** | **退出警戒态回到聊天**（暗号默认 `moyu`，可在 `config.json` 的 `boss_unlock_code` 修改） |
 
-### 网页 / 扩展面板版（`index.html`）
+### TUI 快捷键与指令大全
 
-- `Esc` 老板警戒态（暗号 `moyu` 或 `Ctrl+Alt+M` 解除，警戒态输入框支持假命令）。
-- `F8` 只读假日志流；`Alt+B` **毛玻璃模糊盲打**（中文输入法候选框照常弹出）。
-- `Alt+C` 阅后即焚；`Alt+H` 隐藏输入行；`F2` / `Shift+F2` 切会话。
-- 指令 `/scene`、`/g`、`/p`、`/u`、`/back`、`/img`、`/demo`、`/clear` 与 TUI 通用。
+| 按键 / 指令 | 说明 |
+|---|---|
+| `Tab` / `/ls` | 打开会话管理器（未读优先排序） |
+| `↑` / `↓`（选择器内） | 选择器上下移动；`Shift+Tab` 上移，`Ctrl+R` 同步通讯录 |
+| `Enter` | 发送当前输入，或在选择器进入会话 |
+| `←` / `→` / `Home` / `End` / `Del` | 编辑输入框光标位置 |
+| `Esc` | 老板警戒态（假 CMD） |
+| 警戒态输 `exit` 或 `moyu`，或 `Ctrl+\` | 解除警戒态回到聊天 |
+| `Ctrl+\`（平时） | 清屏阅后即焚（同步清后端消息缓存与未读计数） |
+| `F2` / `F3`（或 `/next` `/prev`） | 切换下一个 / 上一个已添加会话（自动拉历史） |
+| `/u 序号` | 切到指定 `session_index` 的会话 |
+| `/g 关键词 消息` 或 `/g 群号 [消息]` | 按群名关键词或群号切群，可顺手直接发送（例：`/g 摸鱼 今晚走吗`） |
+| `/p 关键词 消息` 或 `/p QQ号 [消息]` | 按昵称关键词或 QQ 号切私聊并发送 |
+| `/rm` | 从已添加会话列表移除当前会话（同时写回 `config.json`） |
+| `/history [条数]`（或 `/back`） | 手动拉取当前会话最近 N 条历史（已用日志稀释） |
+| `F4` / `/clear` 或 `/cls` | 清屏并清空后端内存消息缓存 |
+| `F7` / `/blind` | 盲打模式：输入在屏幕上显示为 hex 数据块，原文绝不上屏 |
+| `F8` / `/tail`（再按一次退出） | 只读全屏日志流（VS Code 中 `F8` 可能被“下一个问题”抢走，推荐 `/tail`） |
+| `F9` / `/scene [名字]` | 切换聊天正文的嵌入载体格式（见下节） |
+| `/auto` | 开关空闲时的自动日志背景流（默认关闭） |
+| `/qr` / `/qr force` | 终端内二维码登录（先自动尝试免扫码）/ 强制出新二维码 |
+| `/login` | 检查登录状态并同步全部群聊、好友列表 |
+| `/webui` | 备用：自动带上 token 在浏览器打开 NapCat WebUI |
+| `/demo` | 本地模拟群友对话（不连 QQ 也能试玩聊天、穿插与老板键） |
+| `/help`（正常聊天界面） | 显示聊天指令帮助 |
+| `Ctrl+C` | 退出 TUI，终端留下干净的 `48 passed` 摘要 |
 
-## 🚀 可靠登录 QQ（已预装环境 / 从源码部署）
+> 可直接贴进 VS Code 代码顶部的 `//` 注释版速查表：[`docs/boss-keys-comment.txt`](docs/boss-keys-comment.txt)。
 
-> 注意：**NapCat 上游仓库（`NapNeko/NapCatQQ`）已清空 GitHub Releases 和主分支源码**，官方旧一键安装器（`NapCatInstaller.exe`）内部硬编码去上游下载 `NapCat.Shell.zip`，现在会因 404 失败。
-> 本工具采用**社区归档发行版 + 纯 Node 自包含模式**运行，无需注入、无需管理员权限，也不影响你电脑上正在使用的官方 QQ。
+---
 
-### 方式 A：本机已预装的环境（`C://NapCat`）
-本机已在 `C://NapCat//NodeShell` 部署好 NapCat v4.18.42（来自社区归档仓库 [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) `v4.18.42` 的 `NapCat.Shell.Windows.Node.zip` 自包含包），并已预写好网络配置：
-- HTTP 服务端：`127.0.0.1:3000`（供本工具发消息）
-- HTTP 客户端上报：`http://127.0.0.1:8765/onebot`（登录后消息自动推给本工具，**无需手动去 WebUI 点设置**）
+## 🎭 `/scene` 嵌入载体格式说明
 
-启动与登录方式（任选其一）：
-0. **免扫码自动登录（已记住上次账号时自动生效）**：任何方式登录成功后，工具会自动记录你的 QQ 号（保存在本地 `login_state.json`）并写入 NapCat 的 `autoLoginAccount`。之后**启动后端、启动 `tui.py`、或输入 `/qr`** 都会先调用 NapCat 原生 `SetQuickLogin` **免扫码恢复登录并自动同步群/好友**，直到 QQ 登录凭证本身过期才需要重新扫码。想换账号时用 `/qr force` 强制出码。
-1. **在 fish-man 里直接扫码（推荐）**：
-   - 终端 TUI 输入 **`/qr`**：直接在**当前终端窗口内用字符画出黑白二维码**（纯标准库解码 PNG 并绘制半块字符，不弹浏览器也不弹看图软件）。按 `R` 手动换新码，`Esc` 退出；二维码临期前会自动换新，手机扫码确认后**自动检测登录并同步群/好友列表**，随后自动切回聊天界面。
-   - 网页版按 **`F9`**（或 `/win`）打开管理抽屉 → 点 **`显示扫码登录二维码`**：二维码直接嵌在面板里，**扫码成功后自动检测登录并同步群聊/好友列表**。
-2. **WebUI 方式**：输入 **`/webui`**——工具会自动读取 `webui.json` 里的真实 token，拼出 `http://127.0.0.1:6099/webui?token=<token>` 完整地址在浏览器打开（不会打开无 token 的死地址），在「QQ 登录」页扫码。
-3. **手动启动**：双击 `C://NapCat//start-napcat.bat`。该进程使用独立内存与 QQ 运行时，关闭它自己的控制台窗口即可停止。
+穿插的随机上下文**统一是上面的真实日志流**；`/scene`（或 `F9`）切换的是**聊天正文被包进哪种数据字段**：
 
-### 方式 B：换机器从零部署（纯 Node 自包含）
-1. 从 [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ/releases/tag/v4.18.42) 下载 **`NapCat.Shell.Windows.Node.zip`**（118 MB，自带 `node.exe`、`wrapper.node`、`QQNT.dll` 和 `napcat` 运行时）。
-2. 完整解压到一个**纯英文无空格路径**（如 `C://NapCat//NodeShell`）。
-3. 预写网络配置：在 `<解压目录>\napcat\config\` 下放好 `onebot11.json`（参考 `config/onebot11.example.json`），将 HTTP 服务端设为 `127.0.0.1:3000`、HTTP 客户端 URL 设为 `http://127.0.0.1:8765/onebot`。
-4. 用自带 Node 直接运行（免管理员）：
-   ```bat
-   cd /d C://NapCat//NodeShell
-   node.exe index.js
+| 场景名 | 聊天正文伪装成 |
+|---|---|
+| `sql`（默认） | 查询结果 JSON 行：`[ROW ] { "id": ..., "src": "昵称前4字", "remark": "聊天内容", "code": 200 }` |
+| `download` | 下载任务注释：`[DL  ] worker=昵称 pct=72% \| note=聊天内容` |
+| `error` | 中间件请求体日志：`[INFO] [http.middleware] ... who=昵称 body="聊天内容"` |
+| `vite` | WebSocket 帧日志：`[vite] [ws:5173] <- frame from=昵称 data="聊天内容" len=...` |
+| `pytest` | 普通日志消息：`[INFO] [昵称前4字] 聊天内容` |
+
+支持简写：`/scene sql`、`/scene dl`（download）、`/scene err`（error）、`/scene ws`（vite）、`/scene test`（pytest）。
+
+### 网页 / VS Code 扩展标签页方式（可选）
+
+- 双击 `start-moyu.bat`（或运行 `python server.py`）后浏览器打开 `http://127.0.0.1:8765`。
+- 或运行 `install-vscode.bat` 安装免打包扩展，在 VS Code 按 `Ctrl+Shift+P` 执行 `Run pytest tests (Verbose)` 在编辑器标签页中打开。
+- 网页版快捷键：`Esc` 警戒态（`moyu` 或 `Ctrl+Alt+M` 解除）、`F9` 或 `/win` 打开右侧会话抽屉（含内嵌二维码按钮）、`F8` 只读流、`Alt+B` 毛玻璃盲打、`Alt+C` 清屏、`F2` 切会话。
+
+---
+
+## 🔐 NapCat 部署与免扫码登录原理
+
+> 上游 `NapNeko/NapCatQQ` 已清空 GitHub Releases 和主分支源码，官方旧一键安装器内置的下载地址会 404。
+> 本项目采用社区归档发行版 + 纯 Node 自包含方式运行，无需注入、不影响官方 QQ。
+
+### 本机预装环境（推荐路径）
+
+- 部署目录：`C:\NapCat\NodeShell`（来自社区归档仓库 `XingYunStar/NapCatQQ` `v4.18.42` 的 `NapCat.Shell.Windows.Node.zip`）。
+- 网络配置（`C:\NapCat\NodeShell\napcat\config\onebot11.json`）：
+  - HTTP 服务端：`127.0.0.1:3000`（本工具发消息、拉历史走这里）；
+  - HTTP 客户端上报：`http://127.0.0.1:8765/onebot`（NapCat 把实时收到的消息 POST 给本工具；后端支持解析 `Transfer-Encoding: chunked`）。
+- **防弹窗与单实例**：`server.py` 拉起 NapCat 时串行加锁（防多线程并发重复拉起），并传入 `NAPCAT_DISABLE_MULTI_PROCESS=1` / `NAPCAT_DISABLE_MULTIPROCESSING=1`（`napcat\config\.env` 也已写入同样配置），使 NapCat 以单进程运行，不会 `fork` 出带可见控制台窗口的子进程。
+- 所有本地 HTTP 请求内置 `urllib.request.ProxyHandler({})` 直连回环地址，不受系统代理/VPN 影响。
+
+### 免扫码自动登录（`login_state.json`）
+
+1. 任何方式登录成功后（含收到 OneBot 事件拿到 `self_id`），自动把 QQ 号写入本地 `login_state.json`，并设置 NapCat `webui.json` 的 `autoLoginAccount` 与 `SetQuickLoginQQ`。
+2. 之后后端启动、TUI 启动、输入 `/qr` 都会优先调用 `SetQuickLogin` 免扫码恢复；`CheckLoginStatus` 确认在线后自动同步通讯录。
+3. 直到 QQ 登录凭证本身过期才需要重新扫码。
+
+### 换机器从零部署（纯 Node 自包含）
+
+1. 从 `XingYunStar/NapCatQQ` Releases（如 `v4.18.42`）下载 **`NapCat.Shell.Windows.Node.zip`**（自带 `node.exe`、`wrapper.node`、`QQNT.dll` 和 `napcat` 运行时）。
+2. 完整解压到**纯英文无空格路径**，如 `C:\NapCat\NodeShell`。
+3. 在 `napcat\config\onebot11.json` 中配置 `httpServers` 监听 `127.0.0.1:3000`、`httpClients` 上报 `http://127.0.0.1:8765/onebot`（参考 `config/onebot11.example.json`）。
+4. 在 `napcat\config\.env` 写入（也可以只靠后端环境变量）：
+   ```ini
+   NAPCAT_DISABLE_MULTI_PROCESS=1
+   NAPCAT_DISABLE_MULTIPROCESSING=1
    ```
-5. 在本项目的 `config.json` 中把 `napcat_dir` 指向 `<解压目录>\napcat`、`napcat_bat` 指向启动脚本即可。所有本地 HTTP 请求已内置 `ProxyHandler({})` 直连回环地址，不受系统代理影响。
+5. `config.json` 中确认 `napcat_dir` 为 `<解压目录>\napcat`。直接用 TUI 输 `/qr` 扫码即可。
+
+---
+
+## ⚙️ `config.json` 常用配置
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `listen_host` / `listen_port` | `127.0.0.1` / `8765` | 本地桥接后端监听地址（只允许本机） |
+| `onebot_http_url` | `http://127.0.0.1:3000` | NapCat OneBot HTTP 服务端地址 |
+| `boss_unlock_code` | `moyu` | 老板警戒态解除暗号 |
+| `context_lines` | `true` | 是否在实时对话前后穿插真实日志 |
+| `fake_log_enabled` | `false` | 是否默认开启空闲背景流（平时不刷屏，建议保持 `false`） |
+| `show_self_sent` | `true` | 自己是否发言回显在终端 |
+| `napcat_dir` | `C:\NapCat\NodeShell\napcat` | NapCat 配置目录 |
+| `auto_login_on_start` | `true` | 后端启动时自动免扫码恢复上次账号 |
+| `sessions` | `[]` | 持久化的已添加会话列表（`/rm` 或选择会话自动维护） |
+
+---
 
 ## 🏗️ 架构与隐私设计
 
 ```
-QQ 群 / 好友 <--> NapCatQQ (OneBot 11)
-                      │ HTTP 客户端上报 POST -> http://127.0.0.1:8765/onebot
-                      │ HTTP 服务端 <--- POST /send_group_msg 等
-                      ▼
-        server.py（本地 127.0.0.1:8765，双通道队列）
-                      ├── ambient 通道：ScenarioEngine 连贯场景流
-                      └── messages 通道：真实聊天（按当前场景即时渲染为数据行）
-                      ▼
-        tui.py（VS Code 终端）  /  index.html（网页或 VS Code 扩展 Webview）
+QQ 群 / 好友 <--> NapCatQQ 单进程 (OneBot 11)
+                     │ HTTP 客户端上报 POST -> http://127.0.0.1:8765/onebot
+                     │ HTTP 服务端 <--- POST /send_group_msg /get_group_msg_history 等
+                     ▼
+       server.py（本地 127.0.0.1:8765，纯标准库 ThreadingHTTPServer）
+                     ├── 后端统一维护会话、未读计数、最后一条消息摘要
+                     └── ScenarioEngine 真实日志流 + 场景化聊天渲染
+                     ▼
+       tui.py（VS Code 终端）  /  index.html（网页或 VS Code 扩展 Webview）
 ```
 
-- **真实号码与昵称不出后端**：网页前端只能拿到会话序号 `session_index` 和渲染好的日志行，看不到群号、QQ 号或真实昵称。
-- **防本地 CSRF**：所有 `/api/*` POST 要求自定义请求头 `X-Moyu-Client: 1` 且拒绝跨域预检，浏览器里其他网站无法偷偷调用本机接口发消息。
-- **网页标题不闪消息**：`<title>` 固定，绝不带未读数或群名。
+- **防本地 CSRF**：所有 `/api/*` POST 要求自定义请求头 `X-Moyu-Client: 1` 且拒绝跨域预检，网页脚本无法偷偷调用本机接口发消息。
+- **Windows 端口防抢占**：后端关闭 `allow_reuse_address`，避免新旧两个后端同时绑定 `8765` 分流请求。
+- **不输出敏感日志到控制台**：`server.py` 控制台不打印聊天内容，内部异常写入本地 `server-error.log`（已被 `.gitignore` 忽略）。
+- **网页版隐藏真实号码**：网页前端主要使用 `session_index`，标题固定不闪未读数。
+
+## ❓ 常见问题速查（更多见 [`docs/USAGE.md`](docs/USAGE.md)）
+
+- **运行 `tui.py` 闪一下就退出**：确认仓库里的 `tui.py` 末尾有 `if __name__ == "__main__": main()`（已修复）；或检查 `python` 是否可用。
+- **按了 Esc 后输 `/help` 提示不是命令**：你处于老板警戒态，输 `exit` 回车即可回到聊天（警戒态底部是 `C:\...>` 而不是聊天提示）。
+- **觉得弹出额外空终端窗口**：旧版本 NapCat 多进程 fork 会导致弹窗，当前版本已通过 `NAPCAT_DISABLE_MULTI_PROCESS=1` 彻底解决；若升级前残留了旧 `node.exe`，可在任务管理器结束后由本工具重新拉起一次。
+- **群聊发得出去收不到**：确认没有残留多个 `server.py` 同时监听 `8765`（重启 TUI 前把旧的 `Ctrl+C` 停掉）；确认 `onebot11.json` 的 `httpClients` 指向 `http://127.0.0.1:8765/onebot`。
+- **拉历史提示“历史暂未同步 / 消息不存在”**：该群在 NapCat 本地没有缓存，属正常现象；直接在群里收发新消息即可，或换个有近期消息的群拉历史。
 
 ## ⚠️ 免责声明
 
@@ -156,8 +250,3 @@ QQ 群 / 好友 <--> NapCatQQ (OneBot 11)
 ## License
 
 MIT
-
-## 🆕 实时收消息与自动历史加载
-
-- 后端完整支持解析 Node HTTP 客户端的 `Transfer-Encoding: chunked` 请求体，NapCat `httpClients` 实时推送不再被丢弃。
-- 打开/切换任何群聊或私聊会话（`Tab` 回车、`F2/F3`、`/g`、`/p`、`/u`）都会**自动拉取最近 15 条历史消息**穿插显示在当前数据场景中；输入 `/history [条数]` 可手动重新拉取（最多 50 条）。历史消息不回写进实时队列，避免重复滚动。

@@ -78,16 +78,9 @@ class ScenarioEngine:
         self._dl_state = None
         return self.scenario
 
-    # ---------------- 背景场景片段（每次返回一段连贯行） ----------------
+    # ---------------- 背景场景片段（每次返回一段连贯日志行） ----------------
     def next_ambient_chunk(self):
-        fn = {
-            "sql": self._chunk_sql,
-            "download": self._chunk_download,
-            "error": self._chunk_error,
-            "vite": self._chunk_vite,
-            "pytest": self._chunk_pytest,
-        }[self.scenario]
-        return fn()
+        return self.log_block()
 
     def _chunk_sql(self):
         t = SQL_TABLES[random.randint(0, len(SQL_TABLES) - 1)]
@@ -206,135 +199,167 @@ class ScenarioEngine:
             out.append(L("dim", f"{ts()} [cov ] TOTAL coverage 86% ({random.randint(2100, 3400)} statements)"))
         return out
 
-    # ---------------- 多语言代码块生成（不同颜色、不同长度、不同类型） ----------------
-    def _code_blocks(self):
-        """候选代码/日志小片段池，每段 1~5 行，带各自语法高亮色。"""
-        t = ts()
-        rid = random.randint(10000, 99999)
-        n = random.randint(12, 480)
-        ms = round(random.uniform(1.2, 48.0), 2)
-        h = hex(random.randint(16 ** 7, 16 ** 8))[2:9]
+    # ---------------- 真实终端日志引擎（按真实频次加权分配颜色与级别） ----------------
+    # 颜色收敛为 5 种：plain(默认白) > dim(灰) > green(成功/200) > yellow(WARN) > red(少量 ERROR)
+    LOG_LEVEL_WEIGHTS = [
+        ("info", 34),     # 普通业务/框架 INFO -> plain
+        ("http", 22),     # HTTP 访问日志 -> plain 为主，少量 green
+        ("db", 16),       # SQL / Redis / 连接池 -> dim/plain
+        ("debug", 11),    # DEBUG 诊断 -> dim
+        ("warn", 9),      # WARN 告警 -> yellow
+        ("success", 8),   # 任务完成 / pytest PASSED / 健康检查 -> green
+        ("error", 3),     # 偶发报错+短堆栈 -> red 1~2 行 + dim 栈帧
+    ]
+    _LOG_CHOICES = [k for k, w in LOG_LEVEL_WEIGHTS for _ in range(w)]
+
+    def _log_ts(self, fmt="iso_ms"):
+        """单调微递增时间戳（不超前于真实时间太多，读起来连贯）。"""
+        now = time.time()
+        last = getattr(self, "_log_clock", now - 0.5)
+        clock = max(last, now - 1.2) + random.uniform(0.001, 0.16)
+        if clock > now + 0.8:
+            clock = now - random.uniform(0.01, 0.4)
+        self._log_clock = clock
+        if fmt == "iso_ms":
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock)) + f".{int(clock * 1000) % 1000:03d}"
+        if fmt == "comma_ms":
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clock)) + f",{int(clock * 1000) % 1000:03d}"
+        if fmt == "hms_ms":
+            return time.strftime("%H:%M:%S", time.localtime(clock)) + f".{int(clock * 1000) % 1000:03d}"
+        if fmt == "iso_t":
+            return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(clock)) + f".{int(clock * 1000) % 1000:03d}+08:00"
+        return time.strftime("%H:%M:%S", time.localtime(clock))
+
+    def _trace(self):
+        return f"{random.randint(0, 16 ** 12):012x}"
+
+    def log_block(self):
+        """按权重抽取一类真实日志（或一小段连贯上下文），返回 [{"kind","text"}, ...]。
+        只产出日志/报错/测试结果，绝不出现源代码；颜色受级别约束。
+        """
+        kind = random.choice(self._LOG_CHOICES)
+        ts = self._log_ts()
+        if kind == "info":
+            return self._log_info(ts)
+        if kind == "http":
+            return self._log_http()
+        if kind == "db":
+            return self._log_db()
+        if kind == "debug":
+            return self._log_debug()
+        if kind == "warn":
+            return self._log_warn()
+        if kind == "success":
+            return self._log_success()
+        return self._log_error()
+
+    def _log_info(self, ts):
+        tid = self._trace()
+        path = random.choice([
+            "/api/v1/parameters/query", "/api/v1/orders/detail", "/api/v2/model/infer",
+            "/api/v1/user/profile", "/api/internal/config/sync", "/api/v1/report/export",
+        ])
+        rows = random.randint(3, 240)
+        ms = round(random.uniform(1.5, 42.0), 2)
+        choice = random.random()
+        if choice < 0.34:
+            th = random.randint(2, 18)
+            out = [
+                L("plain", f"{ts}  INFO  [http-nio-8080-exec-{th}] [{tid[:8]}] o.s.w.s.DispatcherServlet - POST {path} 200 ({ms} ms)"),
+            ]
+            if random.random() < 0.45:
+                out.append(L("dim", f"{ts}  DEBUG [http-nio-8080-exec-{th}] [{tid[:8]}] c.d.o.r.ParamMapper - ==> Parameters: tenantId={random.randint(10, 99)}, page=1"))
+            return out
+        if choice < 0.68:
+            return [L("plain", f"{ts} INFO  [order.service:142] [req:{tid[:10]}] loaded page size={rows} from cache={random.choice(['hit', 'miss', 'hit'])}, cost={ms}ms")]
+        if choice < 0.85:
+            return [
+                L("plain", f"{ts} [kafka-consumer-3] poll batch topic=order-events partition={random.randint(0,5)} offset={random.randint(90000, 999999)} records={random.randint(16, 200)} lag={random.randint(0, 40)}"),
+            ]
+        return [L("plain", f"{ts} INFO  [scheduler-{random.randint(1,8)}] cron job report_metric_sync triggered, misfire_policy=DO_NOTHING shard={random.randint(0, 7)}/{random.randint(8, 16)}")]
+
+    def _log_http(self):
+        ip = f"10.24.{random.randint(1, 60)}.{random.randint(2, 250)}"
+        port = random.randint(40000, 63000)
+        method = random.choice(["GET", "GET", "GET", "POST", "PUT", "POST"])
+        path = random.choice([
+            "/api/v1/orders?page=1&size=20", "/healthz", "/api/v1/parameters?scene=default",
+            "/metrics", "/api/v2/reports/query", "/api/v1/auth/refresh", "/assets/index-8f3c1a.js",
+        ])
+        code = random.choices([200, 200, 200, 200, 201, 204, 304, 404], weights=[55, 10, 10, 10, 5, 4, 4, 2])[0]
+        t = time.strftime("%H:%M:%S")
+        if random.random() < 0.55:
+            # uvicorn 风格（200 大部分保持 plain，偶尔 green）
+            lvl = "green" if code in (200, 201) and random.random() < 0.25 else "plain"
+            return [L(lvl, f'INFO:     {ip}:{port} - "{method} {path} HTTP/1.1" {code} {"OK" if code == 200 else ""}'.rstrip())]
+        # nginx combined
+        dstr = time.strftime("%d/%b/%Y:%H:%M:%S %z")
+        return [L("plain", f'{ip} - - [{dstr}] "{method} {path} HTTP/1.1" {code} {random.randint(0 if code == 204 else 182, 4096)} "-" "python-httpx/0.27.0" rt={round(random.uniform(0.002, 0.06), 3)}')]
+
+    def _log_db(self):
+        tb = random.choice(SQL_TABLES)
+        ms = round(random.uniform(0.4, 14.0), 2)
+        r = random.random()
+        if r < 0.35:
+            return [L("dim", f"{self._log_ts('iso_ms')} [SQL] SELECT id, module, status, update_time FROM {tb} WHERE status IN (0,1) LIMIT {random.choice([10, 20, 50])} -- {ms}ms rows={random.randint(1, 50)}")]
+        if r < 0.62:
+            return [L("plain", f"{self._log_ts()} [pool] checkout conn=0x{random.randint(4096, 65535):x} active=7/20 idle=13 wait=0.2ms acquire={ms}ms")]
+        if r < 0.82:
+            return [L("dim", f"{self._log_ts('comma_ms')} INFO  [redis.client] HGETALL cache:hot:{tb} hit fields={random.randint(3, 18)} ttl={random.randint(60, 3500)}s")]
+        return [L("plain", f"{self._log_ts('iso_t')} 0 [Note] InnoDB: buffer pool hit rate {random.randint(980, 999)}/1000 pages_used={random.randint(32, 512)}k")]
+
+    def _log_debug(self):
+        return [L("dim", random.choice([
+            f"{self._log_ts()} DEBUG [gc] young gc pause {round(random.uniform(2, 19), 1)} ms, heap used {random.randint(38, 62)}% -> {random.randint(21, 34)}%",
+            f"{self._log_ts('hms_ms')} [netty] channel active remote=/10.20.0.{random.randint(2, 250)}:{random.randint(5000, 30000)} idle_timeout=60s",
+            f"{self._log_ts('comma_ms')} DEBUG [http.client] connection reused keep-alive to 127.0.0.1:3000 inflight=2 max=20",
+            f"{self._log_ts('iso_ms')}  DEBUG [config] refresh keys=['boxThresh','scoreWeight','maxRetry'] version=v{random.randint(40, 99)}",
+        ]))]
+
+    def _log_warn(self):
+        ms = round(random.uniform(210.0, 1800.0), 1)
+        return [L("yellow", random.choice([
+            f"{self._log_ts('iso_ms')}  WARN  [http-nio-8080-exec-9] c.d.o.service.RiskGuard - slow downstream call url=/api/risk/check cost={ms}ms threshold=200ms",
+            f"{self._log_ts('comma_ms')} WARNING [upstream] retrying request attempt={random.randint(1, 2)}/3 after status=502 backoff={random.randint(50, 300)}ms",
+            f"{self._log_ts('hms_ms')} [WARN ] slow query detected Query_time={round(ms / 1000, 3)} Lock_time=0.0001 Rows_examined={random.randint(8000, 96000)}",
+            f"{self._log_ts('iso_ms')}  WARN  [gateway] circuit breaker half-open for pay_channel (fail_rate={random.randint(12, 28)}%, window=60s)",
+        ]))]
+
+    def _log_success(self):
+        if random.random() < 0.5:
+            tname = random.choice([
+                "tests/test_parameters.py::test_save_default", "tests/test_order.py::test_create_order",
+                "tests/test_auth.py::test_token_expire", "tests/test_cache.py::test_ttl_refresh",
+            ])
+            return [L("green", f"{tname} PASSED [{random.randint(12, 99):2d}%]")]
+        return [L("green", f"{self._log_ts('hms_ms')} [OK] task settle_batch_{random.randint(1000, 9999)} completed processed={random.randint(80, 640)} failed=0 cost={random.randint(40, 380)}ms")]
+
+    def _log_error(self):
+        """低频报错：1~2 行红字 + 灰色栈帧（绝不整屏爆红）。"""
+        tid = self._trace()[:10]
+        ts = self._log_ts("iso_ms")
+        if random.random() < 0.55:
+            return [
+                L("red", f"{ts} ERROR [http-nio-8080-exec-13] [{tid}] o.a.c.c.DispatcherServlet - Servlet.service() threw exception"),
+                L("dim", f"java.net.SocketTimeoutException: Read timed out after 3000ms"),
+                L("dim", f"\tat java.base/java.net.SocketInputStream.socketRead0(Native Method)"),
+                L("dim", f"\tat com.example.gateway.HttpClient.execute(HttpClient.java:{random.randint(80, 220)})"),
+            ]
         return [
-            # Python async
-            [
-                L("cyan", "async def fetch_batch(conn, keys: list[int]) -> dict:"),
-                L("plain", "    rows = await conn.fetch('SELECT * FROM t_order WHERE id = ANY($1)', keys)"),
-                L("purple", "    return {r['id']: dict(r) for r in rows if r['status'] != 9}"),
-            ],
-            # Python decorator
-            [
-                L("yellow", "@retry(stop_max_attempt=3, wait_fixed_ms=200)"),
-                L("cyan", "def post_callback(url: str, payload: dict) -> httpx.Response:"),
-                L("plain", "    return httpx.post(url, json=payload, timeout=8).raise_for_status()"),
-            ],
-            # Python 1-liner (短)
-            [L("purple", f"ok = all(x.get('code') == 0 for x in results[:{random.randint(5, 40)}])")],
-            # Python 1-liner (长)
-            [L("plain", f"result = sorted((x for x in batch if x.enabled), key=lambda x: (x.priority, x.ts), reverse=True)[:{random.randint(16, 64)}]")],
-            # Git diff
-            [
-                L("cyan", "@@ -58,6 +58,9 @@ class OrderRepository:"),
-                L("red", "-        cur.execute('SELECT * FROM t_order LIMIT 10')"),
-                L("green", "+        rows = cur.fetchmany(size=50)"),
-                L("green", "+        logger.info('loaded %d rows from shard_%d', len(rows), shard_id)"),
-            ],
-            # TypeScript interface
-            [
-                L("blue", "export interface PageQuery<T> {"),
-                L("purple", "  cursor: string | null;"),
-                L("plain", "  items: T[];"),
-                L("cyan", "  total: number;"),
-                L("blue", "}"),
-            ],
-            # Vue / TS composable
-            [
-                L("purple", "const loading = ref(false)"),
-                L("cyan", "const { data, refresh } = useFetch('/api/parameters', { lazy: true })"),
-                L("green", "watch(page, () => refresh(), { debounce: 150 })"),
-            ],
-            # SQL EXPLAIN 计划
-            [
-                L("yellow", f"EXPLAIN SELECT id, status FROM {random.choice(SQL_TABLES)} WHERE tenant_id = {random.randint(100, 999)};"),
-                L("cyan", f"Index Scan using idx_tenant_id on t (cost=0.42..{ms} rows={n})"),
-                L("dim", "  Index Cond: (tenant_id = 1024)"),
-                L("green", f"Execution Time: {ms} ms"),
-            ],
-            # SQL DML
-            [
-                L("purple", f"UPDATE {random.choice(SQL_TABLES)} SET status = 1, update_time = NOW() WHERE id = {rid};"),
-                L("green", f"Query OK, {random.randint(1, 3)} row affected ({ms} ms)"),
-            ],
-            # Rust
-            [
-                L("yellow", "impl<'a> CachePool<'a> {"),
-                L("cyan", "    pub fn get(&self, key: &str) -> Result<Option<Bytes>, CacheErr> {"),
-                L("plain", "        self.inner.get(key).map(|v| v.map(Bytes::from)).map_err(Into::into)"),
-                L("dim", "    }"),
-            ],
-            # Go
-            [
-                L("cyan", "for job := range jobs {"),
-                L("plain", "    res, err := process(ctx, job)"),
-                L("yellow", "    if err != nil { log.Warn().Err(err).Msg('job failed'); continue }"),
-                L("green", "    out <- res"),
-                L("cyan", "}"),
-            ],
-            # YAML 配置
-            [
-                L("blue", "server:"),
-                L("cyan", "  host: 0.0.0.0"),
-                L("purple", "  port: 8080"),
-                L("green", f"  read_timeout: {random.randint(5, 30)}s"),
-            ],
-            # Docker build
-            [
-                L("cyan", f"#{random.randint(8, 19)} [builder 4/6] RUN cargo build --release --offline"),
-                L("dim", f"#{random.randint(20, 29)} DONE {round(random.uniform(2, 18), 1)}s"),
-                L("green", "exporting to image: sha256:" + h + " done"),
-            ],
-            # Redis CLI
-            [
-                L("red", f"127.0.0.1:6379> HGETALL cache:order:{rid}"),
-                L("cyan", '1) "expire"  2) "3600"  3) "state"  4) "done"'),
-            ],
-            # pytest 短行
-            [L("green", f"tests/test_order.py::test_flow_{random.randint(1, 40)} PASSED [{random.randint(10, 95):2d}%]")],
-            # pytest 覆盖/失败
-            [
-                L("dim", f"{t} [cov ] src/core/loader.py   184  12   93%"),
-                L("yellow", f"{t} [cov ] TOTAL coverage {random.randint(82, 92)}%"),
-            ],
-            # HTTP access 短日志 / 长日志
-            [L("cyan" if random.random() < 0.5 else "plain", f'{t} [HTTP] {random.choice(["GET /api/v1/orders?page=1", "POST /api/auth/token", "GET /healthz", "PUT /api/params/batch"])} 200 OK {ms} ms')],
-            [L("blue", f'{t} [nginx] 10.24.{random.randint(1, 255)}.{random.randint(2, 250)} "POST /v2/checkout/confirm?channel=wxpay&app_id=wx{rid} HTTP/1.1" 200 {random.randint(320, 4096)}B rt={round(ms/1000, 3)}s')],
-            # 编译 warning / 短提示
-            [L("yellow", f"warning: unused variable `cache_{h[:4]}` --> src/cache/store.rs:{random.randint(20, 190)}:9")],
-            [L("dim", random.choice([
-                "# TODO: refactor connection pool backoff strategy",
-                "// eslint-disable-next-line react-hooks/exhaustive-deps",
-                "pass  # fallback to local cache",
-            ]))],
-            # Vite 构建
-            [L("green", f"dist/assets/{random.choice(['index', 'vendor', 'MonitorView'])}-{h[:8]}.js  {round(random.uniform(40, 380), 2)} kB │ gzip: {round(random.uniform(12, 95), 2)} kB")],
-            # 异常堆栈小段
-            [
-                L("red", "Traceback (most recent call last):"),
-                L("dim", '  File "app/service/retry.py", line 41, in call'),
-                L("red", "ConnectionResetError: [WinError 10054] 远程主机强迫关闭了一个现有的连接。"),
-            ],
+            L("red", f"{self._log_ts('comma_ms')} ERROR [worker-7] [req:{tid}] task execute failed: RuntimeError: invalid payload schema (key='params' missing)"),
+            L("dim", f'    raise ValueError("schema validation failed for field params")'),
+            L("red", "RuntimeError: schema validation failed (marked 1 retryable error, backoff 5s)"),
         ]
 
+    # 兼容旧调用名：历史稀释与场景穿插都走同一个真实日志引擎
     def code_filler(self, min_lines=1, max_lines=4):
-        """生成一段随机长度、随机颜色、混合类型的代码行（用于穿插与历史稀释）。"""
         want = random.randint(min_lines, max(1, max_lines))
-        blocks = self._code_blocks()
-        # 一半概率保留一整段连贯代码块（自然长度 1~5 行），一半概率跨语言打散拼接
-        if random.random() < 0.5:
-            return list(random.choice(blocks))
-        pool = [ln for blk in blocks for ln in blk if len(ln["text"]) >= 12]
         out = []
+        # 一半概率取一段连贯的日志小剧场（如请求+SQL 或报错栈），一半概率按权重混合多条日志
+        if random.random() < 0.5:
+            out.extend(self.log_block())
         while len(out) < want:
-            out.append(random.choice(pool))
+            out.extend(self.log_block())
         return out
 
     # ---------------- 聊天前后的上下文穿插 ----------------
@@ -342,10 +367,10 @@ class ScenarioEngine:
         """返回 (pre_lines, post_lines)，只在有真实对话时穿插，平时不刷。"""
         if not self._ctx_enabled():
             return [], []
-        pre = self.code_filler(1, 3) if random.random() < 0.9 else []
-        post = self.code_filler(1, 2) if random.random() < 0.75 else []
+        pre = self.code_filler(1, 2) if random.random() < 0.88 else []
+        post = self.code_filler(1, 1) if random.random() < 0.6 else []
         if not pre and not post:
-            pre = self.code_filler(1, 2)
+            pre = self.log_block()
         return pre, post
 
     def _ctx_enabled(self):
