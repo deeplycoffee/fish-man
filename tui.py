@@ -21,7 +21,10 @@ import unicodedata
 import urllib.error
 import urllib.request
 
+import qrterm
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
@@ -132,6 +135,11 @@ class TerminalUI:
         self.picker_filter = ""
         self.picker_sel = 0
         self.picker_items = []
+        self.qr_lines = []
+        self.qr_qwidth = 0
+        self.qr_fetched_at = 0.0
+        self.qr_status_text = "正在初始化二维码..."
+        self.qr_refresh_requested = False
         self.cwd = os.getcwd().replace("/", "\\")
         self.unlock_code = "moyu"
         self.page_title = "pytest - test session"
@@ -139,8 +147,12 @@ class TerminalUI:
 
     # ---------- HTTP ----------
     def http_get(self, path, timeout=3):
-        with urllib.request.urlopen(self.base_url + path, timeout=timeout) as r:
+        with LOCAL_OPENER.open(self.base_url + path, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
+
+    def http_get_bytes(self, path, timeout=8):
+        with LOCAL_OPENER.open(self.base_url + path, timeout=timeout) as r:
+            return r.read()
 
     def http_post(self, path, body, timeout=8):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -149,7 +161,7 @@ class TerminalUI:
             headers={"Content-Type": "application/json", "X-Moyu-Client": "1"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with LOCAL_OPENER.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
 
     # ---------- ANSI 绘制（所有输出都持锁） ----------
@@ -167,9 +179,12 @@ class TerminalUI:
         return max(40, sz.columns), max(10, sz.lines)
 
     def region_top(self):
-        return self.rows if self.mode == "tail" else max(3, self.rows - 2)
+        return self.rows if self.mode in ("tail", "qr") else max(3, self.rows - 2)
 
     def draw_bottom(self, force=False):
+        if self.mode == "qr":
+            self.draw_qr_screen()
+            return
         cols, rows = self.size()
         if force or (cols, rows) != (self.cols, self.rows):
             self.cols, self.rows = cols, rows
@@ -369,6 +384,154 @@ class TerminalUI:
         self.select_target(it["kind"], int(it["id"]))
         self.close_picker()
 
+    # ---------- 终端内嵌二维码登录 ----------
+    def enter_qr_mode(self):
+        self.mode = "qr"
+        self.qr_refresh_requested = True
+        self.qr_fetched_at = 0.0
+        self.qr_status_text = "正在请求全新二维码（首次需确认 NapCat 运行，约 2~5 秒）..."
+        sys.stdout.write("\x1b[r\x1b[2J\x1b[H\x1b[?25l")
+        sys.stdout.flush()
+        self.draw_qr_screen()
+
+    def draw_qr_screen(self):
+        # 需在 self.lock 内调用
+        cols, rows = self.size()
+        self.cols, self.rows = cols, rows
+        out = ["\x1b[r\x1b[2J\x1b[H"]
+        header = "  [扫码登录] 用手机 QQ 扫码登录 NapCat（不影响当前官方 QQ）"
+        out.append("\x1b[1;1H" + "\x1b[97m" + header[:cols - 1] + RESET)
+        if self.qr_lines:
+            qh = len(self.qr_lines)
+            qw = self.qr_qwidth
+            top_row = max(2, (rows - 3 - qh) // 2 + 1)
+            left_col = max(1, (cols - qw) // 2 + 1)
+            for i, ln in enumerate(self.qr_lines[:max(1, rows - 4)]):
+                r = top_row + i
+                if r >= rows - 2:
+                    break
+                out.append(f"\x1b[{r};{left_col}H" + ln)
+        else:
+            msg_row = max(3, rows // 2)
+            out.append(f"\x1b[{msg_row};3H\x1b[93m正在生成二维码，请稍候..." + RESET)
+        sep_row = max(2, rows - 2)
+        status = self.qr_status_text[:cols - 3]
+        out.append(f"\x1b[{sep_row};1H\x1b[K\x1b[93m  状态: {status}" + RESET)
+        out.append(f"\x1b[{rows};1H\x1b[K\x1b[90m  [R] 换一张新二维码    [Esc] 退出扫码返回聊天    （全程在终端内，不弹窗）" + RESET)
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+    def exit_qr_mode(self, msg_lines=None):
+        self.mode = "normal"
+        sys.stdout.write("\x1b[r\x1b[?25h")
+        self.cols, self.rows = self.size()
+        sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
+        self.wipe_screen(self.fake_boot_lines())
+        if msg_lines:
+            self.write_lines(msg_lines)
+        self.draw_bottom(force=True)
+
+    def _load_qr_matrix(self):
+        r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": False, "refresh": True}, timeout=45)
+        if r.get("logged_in"):
+            return ("logged_in", r)
+        if not r.get("qrcode_url"):
+            raise RuntimeError(r.get("message") or "未获取到二维码图片")
+        data = self.http_get_bytes("/api/qrcode.png", timeout=10)
+        w, h, gray = qrterm.decode_png_gray(data)
+        m = qrterm.extract_matrix(w, h, gray)
+        lines = qrterm.render_terminal_lines(m, quiet=4, max_width=120)
+        qw = len(m) + 8
+        return ("matrix", (lines, qw))
+
+    def _finish_qr_login(self):
+        try:
+            r = self.http_post("/api/login", {"action": "login"}, timeout=20)
+            b = self.http_get("/api/bootstrap", timeout=8)
+            with self.lock:
+                self.sessions = b.get("sessions", self.sessions)
+                self.last_seq = b.get("last_seq", self.last_seq)
+                if self.active_session < 0 and self.sessions:
+                    self.active_session = self.sessions[0]["index"]
+            if r.get("ok"):
+                msg = f"扫码登录成功！已登录 {r.get('nickname', '')} ({r.get('uin_masked', '')})，已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友。按 Tab 选择会话开始聊天。"
+                lines = [{"kind": "green", "text": "[login] " + msg}]
+            else:
+                lines = [{"kind": "yellow", "text": f"[login] 已登录成功，但同步通讯录失败：{r.get('error', '')}（稍后输 /login 重试）"}]
+        except Exception as e:
+            lines = [{"kind": "yellow", "text": f"[login] 已登录，自动同步异常：{e}（稍后手动输 /login）"}]
+        with self.lock:
+            self.exit_qr_mode(lines)
+
+    def qr_worker(self):
+        last_status_check = 0.0
+        last_draw = 0.0
+        while not self.stop_event.is_set():
+            if self.mode != "qr":
+                self.stop_event.wait(0.5)
+                continue
+            try:
+                # 1. 请求/刷新二维码
+                do_refresh = False
+                with self.lock:
+                    if self.qr_refresh_requested:
+                        do_refresh = True
+                        self.qr_refresh_requested = False
+                if do_refresh:
+                    with self.lock:
+                        self.qr_status_text = "正在刷新全新二维码..."
+                    kind, payload = self._load_qr_matrix()
+                    if kind == "logged_in":
+                        self._finish_qr_login()
+                        continue
+                    with self.lock:
+                        if self.mode == "qr":
+                            self.qr_lines, self.qr_qwidth = payload
+                            self.qr_fetched_at = time.time()
+                            self.qr_status_text = "二维码已就绪，请用手机 QQ 扫码并在手机上确认"
+                            self.draw_qr_screen()
+                    last_status_check = time.time()
+                    continue
+
+                # 2. 定时检测登录状态
+                now = time.time()
+                if self.qr_fetched_at and now - last_status_check >= 3.0:
+                    last_status_check = now
+                    st = self.http_post("/api/login", {"action": "status"}, timeout=8)
+                    if st.get("ok") and st.get("logged_in"):
+                        with self.lock:
+                            if self.mode == "qr":
+                                self.qr_status_text = "检测到已登录，正在同步群聊与好友列表..."
+                                self.draw_qr_screen()
+                        self._finish_qr_login()
+                        continue
+                    if not st.get("running"):
+                        with self.lock:
+                            if self.mode == "qr":
+                                self.qr_status_text = "NapCat 未运行或已退出，按 R 重新拉起并生成二维码"
+                                self.draw_qr_screen()
+                    elif self.qr_fetched_at and now - self.qr_fetched_at > 85:
+                        # 二维码临期前自动换新，避免用户扫到过期码
+                        with self.lock:
+                            if self.mode == "qr":
+                                self.qr_refresh_requested = True
+
+                # 3. 每秒刷新一次底部倒计时提示
+                if now - last_draw >= 1.0:
+                    last_draw = now
+                    with self.lock:
+                        if self.mode == "qr" and self.qr_fetched_at:
+                            left = max(0, int(85 - (time.time() - self.qr_fetched_at)))
+                            base = self.qr_status_text.split("（")[0]
+                            self.qr_status_text = f"{base}（{left}s 后自动换码）"
+                            self.draw_qr_screen()
+            except Exception as e:
+                with self.lock:
+                    if self.mode == "qr":
+                        self.qr_status_text = f"获取二维码失败：{str(e)[:60]}（按 R 重试）"
+                        self.draw_qr_screen()
+            self.stop_event.wait(0.4)
+
     def close_picker(self):
         self.mode = "normal"
         self.cols, self.rows = self.size()
@@ -419,6 +582,11 @@ class TerminalUI:
         self.picker_filter = ""
         self.picker_sel = 0
         self.picker_items = []
+        self.qr_lines = []
+        self.qr_qwidth = 0
+        self.qr_fetched_at = 0.0
+        self.qr_status_text = "正在初始化二维码..."
+        self.qr_refresh_requested = False
         self.wipe_screen(self.fake_boot_lines())
 
     def enter_tail(self):
@@ -531,12 +699,8 @@ class TerminalUI:
                 pass
             return
         if cmd == "/qr":
-            try:
-                self.write_lines([{"kind": "dim", "text": "[login] 正在检查 NapCat 并弹出二维码图片..."}], force=True)
-                r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": True}, timeout=45)
-                self.write_lines([{"kind": "green" if r.get("has_qrcode") else "yellow", "text": f"[login] {r.get('message')}（码有效期约2分钟，过期再输 /qr；扫完输 /login 同步群和好友）"}])
-            except Exception as e:
-                self.write_lines([{"kind": "red", "text": f"[login] /qr 失败：{e}"}])
+            with self.lock:
+                self.enter_qr_mode()
             return
         if cmd == "/auto":
             cur = getattr(self, "auto_bg", False)
@@ -749,6 +913,22 @@ class TerminalUI:
         action = None
         arg = None
         with self.lock:
+            if self.mode == "qr":
+                if ch in ("\x00", "\xe0"):
+                    msvcrt.getwch()
+                    return
+                if ch == "\x1b" or ch in ("q", "Q"):
+                    self.exit_qr_mode()
+                    return
+                if ch in ("r", "R", "\r", " "):
+                    self.qr_refresh_requested = True
+                    self.qr_status_text = "手动刷新中..."
+                    self.draw_qr_screen()
+                    return
+                if ch in ("\x03", "\x1c"):
+                    self.exit_qr_mode()
+                    return
+                return
             if self.mode == "picker":
                 self.handle_picker_key(ch)
                 return
@@ -867,6 +1047,7 @@ class TerminalUI:
 
         threading.Thread(target=self.poll_worker, daemon=True).start()
         threading.Thread(target=self.tail_worker, daemon=True).start()
+        threading.Thread(target=self.qr_worker, daemon=True).start()
         t = threading.Thread(target=self.key_worker, daemon=True)
         t.start()
 

@@ -776,6 +776,14 @@ class Handler(BaseHTTPRequestHandler):
                                  "has_qrcode": bool(STATE.qr_image_path()), "webui_url": STATE.napcat_webui_info()["url"]})
                 return
             if action == "ensure_qr":
+                if STATE.login_info or STATE.cfg.get("_login_confirmed"):
+                    try:
+                        j0 = STATE.call_onebot("/get_login_info", {})
+                        if (j0 or {}).get("data", {}).get("user_id"):
+                            self._send_json({"ok": True, "running": True, "logged_in": True, "has_qrcode": False, "message": "QQ 已登录"})
+                            return
+                    except Exception:
+                        pass
                 running = STATE.ensure_napcat_running(25)
                 refreshed = False
                 if running and body.get("refresh", True):
