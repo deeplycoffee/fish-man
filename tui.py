@@ -155,6 +155,7 @@ class TerminalUI:
         self.hidden_count = 0
         self.unread = {}
         self.picker_filter = ""
+        self.picker_msg = ""
         self.picker_sel = 0
         self.picker_items = []
         self.qr_lines = []
