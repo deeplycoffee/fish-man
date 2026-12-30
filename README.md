@@ -102,20 +102,33 @@
 - `Alt+C` 阅后即焚；`Alt+H` 隐藏输入行；`F2` / `Shift+F2` 切会话。
 - 指令 `/scene`、`/g`、`/p`、`/u`、`/back`、`/img`、`/demo`、`/clear` 与 TUI 通用。
 
-## 🚀 连接真实 QQ（NapCat 配置）
+## 🚀 可靠登录 QQ（已预装环境 / 从源码部署）
 
-> 建议用 QQ 小号跑 NapCat，非官方协议端存在异地登录验证或风控风险。
+> 注意：**NapCat 上游仓库（`NapNeko/NapCatQQ`）已清空 GitHub Releases 和主分支源码**，官方旧一键安装器（`NapCatInstaller.exe`）内部硬编码去上游下载 `NapCat.Shell.zip`，现在会因 404 失败。
+> 本工具采用**社区归档发行版 + 纯 Node 自包含模式**运行，无需注入、无需管理员权限，也不影响你电脑上正在使用的官方 QQ。
 
-1. 启动 [NapCatQQ](https://github.com/NapNeko/NapCatQQ) 并扫码登录。
-2. 打开 NapCat WebUI → **网络配置**，新建并启用两项：
-   - **HTTP 服务端**（本工具用它发消息）：Host `127.0.0.1`，端口 `3000`；如设 Token，填进 `config.json` 的 `onebot_access_token`。
-   - **HTTP 客户端**（把收到的消息推给本工具）：URL `http://127.0.0.1:8765/onebot`，消息格式 `array`（`string` 也兼容）。
-3. 查群号 / QQ 号：
-   ```bash
-   python server.py --groups
-   python server.py --friends
+### 方式 A：本机已预装的环境（`C://NapCat`）
+本机已在 `C://NapCat//NodeShell` 部署好 NapCat v4.18.42（来自社区归档仓库 [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ) `v4.18.42` 的 `NapCat.Shell.Windows.Node.zip` 自包含包），并已预写好网络配置：
+- HTTP 服务端：`127.0.0.1:3000`（供本工具发消息）
+- HTTP 客户端上报：`http://127.0.0.1:8765/onebot`（登录后消息自动推给本工具，**无需手动去 WebUI 点设置**）
+
+启动与登录方式（任选其一）：
+1. **在 fish-man 里直接扫码（推荐）**：
+   - 终端 TUI 输入 **`/qr`**：自动检查 NapCat（没启动会自动拉起），并**强制刷新一张全新的二维码**用系统看图软件弹出（过期就再输一次 `/qr`），用手机 QQ 扫码确认。
+   - 网页版按 **`F9`**（或 `/win`）打开管理抽屉 → 点 **`显示扫码登录二维码`**：二维码直接嵌在面板里，**扫码成功后自动检测登录并同步群聊/好友列表**。
+2. **WebUI 方式**：输入 **`/webui`**——工具会自动读取 `webui.json` 里的真实 token，拼出 `http://127.0.0.1:6099/webui?token=<token>` 完整地址在浏览器打开（不会打开无 token 的死地址），在「QQ 登录」页扫码。
+3. **手动启动**：双击 `C://NapCat//start-napcat.bat`。该进程使用独立内存与 QQ 运行时，关闭它自己的控制台窗口即可停止。
+
+### 方式 B：换机器从零部署（纯 Node 自包含）
+1. 从 [XingYunStar/NapCatQQ](https://github.com/XingYunStar/NapCatQQ/releases/tag/v4.18.42) 下载 **`NapCat.Shell.Windows.Node.zip`**（118 MB，自带 `node.exe`、`wrapper.node`、`QQNT.dll` 和 `napcat` 运行时）。
+2. 完整解压到一个**纯英文无空格路径**（如 `C://NapCat//NodeShell`）。
+3. 预写网络配置：在 `<解压目录>\napcat\config\` 下放好 `onebot11.json`（参考 `config/onebot11.example.json`），将 HTTP 服务端设为 `127.0.0.1:3000`、HTTP 客户端 URL 设为 `http://127.0.0.1:8765/onebot`。
+4. 用自带 Node 直接运行（免管理员）：
+   ```bat
+   cd /d C://NapCat//NodeShell
+   node.exe index.js
    ```
-4. 发送：在聊天输入框直接敲 `/g 群号 想说的话` 或 `/p QQ号 想说的话` 回车即可（无需提前改配置）。也可以预先在 `config.json` 的 `sessions` 里配好常用会话，用 `F2` 快速切换。
+5. 在本项目的 `config.json` 中把 `napcat_dir` 指向 `<解压目录>\napcat`、`napcat_bat` 指向启动脚本即可。所有本地 HTTP 请求已内置 `ProxyHandler({})` 直连回环地址，不受系统代理影响。
 
 ## 🏗️ 架构与隐私设计
 

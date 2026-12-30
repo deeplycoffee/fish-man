@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'none'; font-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' data:; font-src 'none'">
 <title>pytest - test session</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%230c0c0c'/%3E%3Ctext x='6' y='22' font-family='monospace' font-size='15' fill='%23cccccc'%3E%26gt;_%3C/text%3E%3C/svg%3E">
 <style>
@@ -89,7 +89,12 @@
   </div>
   <div class="dbtns">
     <button id="dlogin">登录 / 同步通讯录</button>
-    <button id="dwebui">打开扫码登录页</button>
+    <button id="dqrBtn">显示扫码登录二维码</button>
+    <button id="dwebui">打开 WebUI 登录页</button>
+  </div>
+  <div id="qrbox" style="display:none;padding:10px 12px;text-align:center;border-bottom:1px solid #242424">
+    <img id="dqrImg" style="width:196px;height:196px;background:#fff;border-radius:6px" alt="QQ login QR">
+    <div id="qrtip" style="color:#aaa;font-size:11px;margin-top:6px">手机 QQ 扫码后自动登录，码过期请再点一次「显示二维码」</div>
   </div>
   <div class="dtabs">
     <button data-t="session" class="active">当前窗口</button>
@@ -474,6 +479,11 @@
       if (r.sessions) sessions = r.sessions;
       return;
     }
+    if (cmd === "/qr") {
+      toggleDrawer(true);
+      showQrInDrawer();
+      return;
+    }
     if (cmd === "/webui") {
       const r = await apiPost("/api/login", { action: "open_webui" });
       addLine([{ cls: "dim", text: `[login] 已打开 NapCat 登录页：${r.webui_url}（扫码后回来 /login 同步）` }], true);
@@ -698,11 +708,50 @@
       : "登录失败：" + (r.error || "请先打开扫码页登录");
     renderDrawerList();
   });
-  document.getElementById("dwebui").addEventListener("click", async () => {
-    await apiPost("/api/login", { action: "open_webui" });
-    document.getElementById("dtitle").textContent = "已在浏览器打开 NapCat 登录页，扫码后点「登录 / 同步通讯录」";
-  });
 
+  let qrPollTimer = null;
+  function stopQrPoll() {
+    if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+  }
+
+  async function showQrInDrawer() {
+    document.getElementById("dtitle").textContent = "正在检查 NapCat 并获取二维码...";
+    const r = await apiPost("/api/login", { action: "ensure_qr", open_image: false });
+    if (r.qrcode_url) {
+      const img = document.getElementById("dqrImg");
+      img.src = r.qrcode_url + "?t=" + Date.now();
+      document.getElementById("qrbox").style.display = "block";
+      document.getElementById("qrtip").textContent = "手机 QQ 扫码登录（码过期点上方按钮刷新）";
+      document.getElementById("dtitle").textContent = "扫码登录中（NapCat 运行正常）";
+      stopQrPoll();
+      qrPollTimer = setInterval(async () => {
+        try {
+          const st = await apiPost("/api/login", { action: "status" });
+          if (st.ok && st.logged_in) {
+            stopQrPoll();
+            document.getElementById("qrbox").style.display = "none";
+            document.getElementById("dtitle").textContent = "扫码成功！正在同步群聊与好友...";
+            document.getElementById("dlogin").click();
+          } else if (!st.running) {
+            stopQrPoll();
+            document.getElementById("dtitle").textContent = "NapCat 已退出，请重新点击二维码按钮";
+          }
+        } catch (_) {}
+      }, 4000);
+    } else {
+      document.getElementById("dtitle").textContent = r.message || "二维码未生成";
+    }
+  }
+
+  document.getElementById("dqrBtn").addEventListener("click", showQrInDrawer);
+
+  document.getElementById("dwebui").addEventListener("click", async () => {
+    document.getElementById("dtitle").textContent = "正在确保 NapCat 启动并打开带 token 的 WebUI...";
+    const r = await apiPost("/api/login", { action: "open_webui", open_browser: true });
+    document.getElementById("dtitle").textContent = r.running
+      ? "已打开 WebUI（链接：" + r.webui_url + "）"
+      : "NapCat 未能自动启动，请双击 C:////NapCat////start-napcat.bat";
+  });
   inp.addEventListener("keydown", async (e) => {
     if (e.key === "Escape") {
       e.preventDefault();

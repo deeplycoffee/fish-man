@@ -525,10 +525,18 @@ class TerminalUI:
             return
         if cmd == "/webui":
             try:
-                r = self.http_post("/api/login", {"action": "open_webui"})
-                self.write_lines([{"kind": "dim", "text": f"[login] 已在默认浏览器打开 NapCat 登录页：{r.get('webui_url')}（扫码后回来输入 /login 同步）"}])
+                r = self.http_post("/api/login", {"action": "open_webui"}, timeout=35)
+                self.write_lines([{"kind": "dim", "text": f"[login] 已打开 WebUI 登录页（running={r.get('running')}）：{r.get('webui_url')}"}])
             except Exception:
                 pass
+            return
+        if cmd == "/qr":
+            try:
+                self.write_lines([{"kind": "dim", "text": "[login] 正在检查 NapCat 并弹出二维码图片..."}], force=True)
+                r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": True}, timeout=45)
+                self.write_lines([{"kind": "green" if r.get("has_qrcode") else "yellow", "text": f"[login] {r.get('message')}（码有效期约2分钟，过期再输 /qr；扫完输 /login 同步群和好友）"}])
+            except Exception as e:
+                self.write_lines([{"kind": "red", "text": f"[login] /qr 失败：{e}"}])
             return
         if cmd == "/auto":
             cur = getattr(self, "auto_bg", False)

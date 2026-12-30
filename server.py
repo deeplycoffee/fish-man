@@ -24,12 +24,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import socket
+import subprocess
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from scenarios import ScenarioEngine, SCENARIOS, SCENARIO_LABELS
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
 MODULE_POOL = [
@@ -63,7 +66,9 @@ def load_config():
     cfg.setdefault("boss_unlock_code", "moyu")
     cfg.setdefault("fake_log_enabled", False)
     cfg.setdefault("context_lines", True)
-    cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099")
+    cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099/webui")
+    cfg.setdefault("napcat_dir", r"C://NapCat//NodeShell//napcat")
+    cfg.setdefault("napcat_bat", r"C://NapCat//start-napcat.bat")
     cfg.setdefault("fake_log_min_sec", 4)
     cfg.setdefault("fake_log_max_sec", 9)
     cfg.setdefault("show_self_sent", True)
@@ -349,6 +354,84 @@ class BridgeState:
         nickname = sender.get("card") or sender.get("nickname") or ""
         self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url)
 
+    def _tcp_open(self, host, port, timeout=1.2):
+        try:
+            with socket.create_connection((host, int(port)), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
+    def napcat_webui_info(self):
+        nd = self.cfg.get("napcat_dir", "")
+        wpath = os.path.join(nd, "config", "webui.json")
+        wcfg = {}
+        if os.path.exists(wpath):
+            try:
+                with open(wpath, "r", encoding="utf-8") as f:
+                    wcfg = json.loads(f.read())
+            except Exception:
+                pass
+        host = wcfg.get("host") or "127.0.0.1"
+        if host in ("0.0.0.0", "::"):
+            host = "127.0.0.1"
+        port = int(wcfg.get("port") or 6099)
+        token = wcfg.get("token") or ""
+        prefix = wcfg.get("prefix") or ""
+        base = f"http://{host}:{port}{prefix}" if prefix else f"http://{host}:{port}"
+        url = f"{base}/webui?token={token}" if token else f"{base}/webui"
+        return {"url": url, "host": host, "port": port, "token": token, "reachable": self._tcp_open(host, port)}
+
+    def qr_image_path(self):
+        nd = self.cfg.get("napcat_dir", "")
+        p = os.path.join(nd, "cache", "qrcode.png")
+        return p if os.path.exists(p) else ""
+
+    def webui_api(self, endpoint, payload=None):
+        info = self.napcat_webui_info()
+        token = info.get("token", "")
+        if not token:
+            raise RuntimeError("未读取到 WebUI token")
+        base = f"http://{info['host']}:{info['port']}"
+        cred = getattr(self, "_webui_cred", "")
+        if not cred:
+            h = hashlib.sha256((token + ".napcat").encode("utf-8")).hexdigest()
+            body = json.dumps({"hash": h}).encode("utf-8")
+            req = urllib.request.Request(base + "/api/auth/login", data=body, headers={"Content-Type": "application/json"}, method="POST")
+            with LOCAL_OPENER.open(req, timeout=8) as r:
+                j = json.loads(r.read().decode("utf-8"))
+            if j.get("code") != 0 or not (j.get("data") or {}).get("Credential"):
+                raise RuntimeError("WebUI 登录鉴权失败: " + str(j.get("message")))
+            cred = j["data"]["Credential"]
+            self._webui_cred = cred
+        body = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(base + endpoint, data=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + cred
+        }, method="POST")
+        try:
+            with LOCAL_OPENER.open(req, timeout=10) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            self._webui_cred = ""
+            raise RuntimeError(f"WebUI API HTTP {e.code}")
+
+    def ensure_napcat_running(self, wait_sec=25):
+        info = self.napcat_webui_info()
+        if info["reachable"]:
+            return True
+        bat = self.cfg.get("napcat_bat", "")
+        if not bat or not os.path.exists(bat):
+            return False
+        try:
+            subprocess.Popen(["cmd", "/c", "start", "NapCat-Login", bat])
+        except Exception:
+            return False
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            if self.napcat_webui_info()["reachable"]:
+                return True
+            time.sleep(1.0)
+        return False
+
     def sync_directory(self):
         info_j = self.call_onebot("/get_login_info", {})
         info = info_j.get("data") if isinstance(info_j, dict) else {}
@@ -414,7 +497,7 @@ class BridgeState:
             headers["Authorization"] = "Bearer " + token
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with LOCAL_OPENER.open(req, timeout=10) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.URLError as e:
             raise RuntimeError(f"无法连接 NapCat HTTP 服务端 ({base})：{e}")
@@ -489,7 +572,7 @@ def call_napcat_public(endpoint):
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=8) as resp:
+    with LOCAL_OPENER.open(req, timeout=8) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -537,6 +620,21 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             self._send_json({"ok": True, "ts": time.time()})
+            return
+
+        if path == "/api/qrcode.png":
+            qp = STATE.qr_image_path()
+            if qp:
+                with open(qp, "rb") as f:
+                    body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self._send_json({"ok": False, "error": "qrcode not ready"}, 404)
             return
 
         if path == "/api/bootstrap":
@@ -642,12 +740,65 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/login":
             action = body.get("action", "login")
             if action == "open_webui":
-                url = STATE.cfg.get("napcat_webui_url", "http://127.0.0.1:6099")
-                try:
-                    webbrowser.open(url)
-                except Exception:
-                    pass
-                self._send_json({"ok": True, "webui_url": url})
+                running = STATE.ensure_napcat_running(25)
+                url = STATE.napcat_webui_info()["url"] if running else STATE.cfg.get("napcat_webui_url", "http://127.0.0.1:6099/webui")
+                if running and body.get("open_browser", True):
+                    try:
+                        os.startfile(url)
+                    except Exception:
+                        try:
+                            webbrowser.open(url)
+                        except Exception:
+                            pass
+                self._send_json({"ok": True, "running": running, "webui_url": url})
+                return
+            if action == "start":
+                running = STATE.ensure_napcat_running(25)
+                self._send_json({"ok": True, "running": running, "webui_url": STATE.napcat_webui_info()["url"]})
+                return
+            if action == "status":
+                running = STATE.napcat_webui_info()["reachable"]
+                logged = False
+                phase = ""
+                if running:
+                    try:
+                        j = STATE.webui_api("/api/QQLogin/CheckLoginStatus")
+                        d = (j or {}).get("data") or {}
+                        logged = bool(d.get("isLogin"))
+                        phase = d.get("loginPhase", "")
+                    except Exception:
+                        try:
+                            j2 = STATE.call_onebot("/get_login_info", {})
+                            logged = bool((j2 or {}).get("data", {}).get("user_id"))
+                        except Exception:
+                            pass
+                self._send_json({"ok": True, "running": running, "logged_in": logged, "phase": phase,
+                                 "has_qrcode": bool(STATE.qr_image_path()), "webui_url": STATE.napcat_webui_info()["url"]})
+                return
+            if action == "ensure_qr":
+                running = STATE.ensure_napcat_running(25)
+                refreshed = False
+                if running and body.get("refresh", True):
+                    try:
+                        rj = STATE.webui_api("/api/QQLogin/RefreshQRcode")
+                        refreshed = (rj or {}).get("code") == 0
+                    except Exception:
+                        refreshed = False
+                    time.sleep(1.0)
+                deadline = time.time() + 10
+                qp = STATE.qr_image_path()
+                while running and not qp and time.time() < deadline:
+                    time.sleep(1.0)
+                    qp = STATE.qr_image_path()
+                if qp and body.get("open_image", True):
+                    try:
+                        os.startfile(qp)
+                    except Exception:
+                        pass
+                msg = "二维码已就绪" if qp else ("NapCat 已启动但二维码尚未生成（可能已登录或启动中）" if running else "NapCat 启动失败，请检查启动脚本")
+                self._send_json({"ok": True, "running": running, "has_qrcode": bool(qp),
+                                 "qrcode_url": "/api/qrcode.png" if qp else None,
+                                 "webui_url": STATE.napcat_webui_info()["url"], "message": msg})
                 return
             try:
                 info, groups, friends = STATE.sync_directory()
