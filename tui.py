@@ -78,12 +78,70 @@ FAKE_HELP = [
     "  /face 名称 [附言]  发 QQ 原生小黄脸（如 /face 摸鱼、/face 笑哭 哈哈、/face 285）",
     "  /scene log   默认场景：聊天行用与周围日志完全一致的日志模板；/recall 撤回本工具刚发的上一条消息",
     "  /search 关键词  搜索本地 SQLite 历史存档；/pin [关键词] 置顶/取消置顶会话；/status 查看运行健康状态",
+    "  /            输入斜杠弹出实时指令补全：↑↓ 选择，Tab 补全，Enter 执行/补全参数，Esc 收起菜单",
     "  保护群发送会要求再按一次空回车确认（防止误发大群），15 秒内有效。",
 ]
 
 
 def c_is_exit(c):
     return c in ("exit", "exit /b", "quit")
+
+
+# 输入 / 时的实时指令提示目录（按常用度排序）：(指令, 参数格式, 说明, 是否需要参数, 别名元组)
+CMD_CATALOG = [
+    ("/ls", "", "打开会话管理器（同 Tab，按活跃排序）", False, ("/list",)),
+    ("/g", "<群关键词/群号> [消息]", "切到指定群聊；带消息则直接发到该群", True, ()),
+    ("/p", "<QQ号/备注关键词> [消息]", "切到指定私聊；带消息则直接私发", True, ()),
+    ("/history", "[条数]", "拉取当前会话最近聊天记录（默认15条，日志稀释）", False, ()),
+    ("/face", "<表情名/编号> [附言]", "发 QQ 原生小黄脸（如 /face 摸鱼）", True, ("/f",)),
+    ("/emoji", "", "emoji 速查表与热门 QQ 表情编号", False, ("/em",)),
+    ("/status", "", "查看登录/后端/本地存档体积健康状态", False, ()),
+    ("/search", "<关键词>", "搜索本地历史存档原文（含已撤回保留的）", True, ()),
+    ("/recall", "", "撤回本工具刚发出的上一条消息", False, ()),
+    ("/pin", "[关键词]", "置顶/取消置顶当前或指定会话", False, ()),
+    ("/login", "", "登录检查并同步群列表与好友列表", False, ()),
+    ("/qr", "[force]", "终端内扫码登录（默认先试免扫码恢复）", False, ()),
+    ("/scene", "[log|sql|dl|err|ws|test]", "切换聊天行伪装载体（默认 log 同模板）", False, ()),
+    ("/help", "", "查看全部指令与老板键说明", False, ("/h",)),
+    ("/u", "[群号/QQ号]", "无参切下一个会话，带号码跳转到指定会话", True, ()),
+    ("/rm", "", "把当前会话从列表移除（不退 QQ 群）", False, ()),
+    ("/webui", "", "浏览器打开 NapCat WebUI 管理页", False, ()),
+    ("/auto", "", "开关空闲自动背景流（默认关闭不刷屏）", False, ()),
+    ("/demo", "", "本地模拟群友对话试玩（不连接 QQ）", False, ()),
+    ("/blind", "", "盲打开关：输入框显示为 hex 数据块", False, ()),
+    ("/tail", "", "进入只读滚动流模式（F8 进出）", False, ()),
+    ("/clear", "", "清屏并清空后端实时队列（阅后即焚）", False, ("/cls",)),
+    ("/next", "", "下一个已添加会话（同 F2）", False, ()),
+    ("/prev", "", "上一个已添加会话（同 F3）", False, ()),
+    ("/back", "[条数]", "回看当前会话最近消息（同 /history）", False, ()),
+    ("/img", "", "复制最近收到的图片链接到剪贴板", False, ()),
+]
+
+
+def compute_cmd_matches(text):
+    """根据当前输入的 / 前缀返回匹配指令列表（精确 > 名称前缀 > 别名匹配）。纯函数便于单测。"""
+    q = str(text or "").strip().lower()
+    if not q.startswith("/"):
+        return []
+    scored = []
+    for order, (name, usage, desc, takes_arg, aliases) in enumerate(CMD_CATALOG):
+        nl = name.lower()
+        al = [a.lower() for a in aliases]
+        if nl == q:
+            sc = 0
+        elif nl.startswith(q):
+            sc = 1
+        elif q in al:
+            sc = 2
+        elif any(a.startswith(q) for a in al):
+            sc = 3
+        else:
+            continue
+        scored.append((sc, order, len(nl), {
+            "cmd": name, "usage": usage, "desc": desc, "takes_arg": takes_arg,
+        }))
+    scored.sort(key=lambda x: (x[0], x[3]["cmd"] == q, x[1], x[2]))
+    return [x[3] for x in scored]
 
 
 def char_w(ch):
@@ -174,6 +232,9 @@ class TerminalUI:
         self.stop_event = threading.Event()
         self.input_q = queue.Queue()
         self.inp = InputBuffer()
+        self.menu_sel = 0          # / 指令补全菜单选中下标
+        self.menu_closed = False   # 本次输入用 Esc 收起菜单后为 True，再次编辑输入自动恢复
+        self._menu_drawn_h = 0     # 上一次绘制菜单占用的行数（用于高度变化时清理残影与调整滚动区）
 
         self.mode = "normal"  # normal | locked | tail
         self.blind = False
@@ -233,22 +294,96 @@ class TerminalUI:
         sz = shutil.get_terminal_size((100, 30))
         return max(40, sz.columns), max(10, sz.lines)
 
+    # ---------- / 指令实时补全菜单 ----------
+    def _menu_active(self):
+        if self.mode != "normal" or self.blind or self.menu_closed:
+            return False
+        if getattr(self, "pending_confirm", None):
+            return False
+        txt = self.inp.text
+        if not txt.startswith("/") or len(txt) > 24:
+            return False
+        if " " in txt or "\t" in txt:
+            return False
+        return True
+
+    def _menu_matches(self):
+        if not self._menu_active():
+            return []
+        return compute_cmd_matches(self.inp.text)
+
+    def _apply_menu_completion(self, item, add_space=True):
+        txt = item["cmd"] + (" " if (add_space and item["takes_arg"]) else "")
+        self.inp.buf = list(txt)
+        self.inp.pos = len(txt)
+        self.menu_sel = 0
+        self.menu_closed = False
+
+    def _build_menu_lines(self, max_w, max_items=6):
+        """生成菜单各行 ANSI 字符串（未带尾部 RESET 之外自行闭合），纯字符串构造不输出终端。"""
+        items = self._menu_matches()
+        if not items:
+            self.menu_sel = 0
+            return []
+        limit = max(1, int(max_items))
+        self.menu_sel = max(0, min(self.menu_sel, len(items) - 1))
+        start = max(0, min(self.menu_sel - limit // 2, max(0, len(items) - limit)))
+        window = items[start:start + limit]
+        lines = []
+        cmd_col = 24  # 指令+参数列固定显示宽度（中文按 2 宽计算）
+        for idx, it in enumerate(window):
+            real_i = start + idx
+            head = it["cmd"] + ((" " + it["usage"]) if it["usage"] else "")
+            head_clip = clip_w(head, cmd_col)
+            head_pad = head_clip + " " * max(0, cmd_col - text_w(head_clip))
+            desc = it["desc"]
+            if real_i == self.menu_sel:
+                row_raw = clip_w("> " + head_pad + "  " + desc, max_w - 2)
+                row_pad = row_raw + " " * max(0, (max_w - 2) - text_w(row_raw))
+                lines.append("\x1b[7m\x1b[97m" + row_pad + RESET)
+            else:
+                h_col = clip_w(head_pad, cmd_col)
+                line = "  " + h_col + "  " + "\x1b[90m" + desc + RESET
+                lines.append(line)
+        end = start + len(window)
+        extra = f"（{start + 1}-{end}/{len(items)}）" if len(items) > limit else f"（共{len(items)}个）"
+        foot = f"指令提示{extra}  ↑↓选择 Tab补全 Enter执行/补全 Esc收起"
+        lines.append("\x1b[90m" + clip_w(foot, max_w) + RESET)
+        return lines
+
     def region_top(self):
-        return self.rows if self.mode in ("tail", "qr") else max(3, self.rows - 2)
+        if self.mode in ("tail", "qr"):
+            return self.rows
+        return max(3, self.rows - 2 - int(getattr(self, "_menu_drawn_h", 0)))
 
     def draw_bottom(self, force=False):
         if self.mode == "qr":
             self.draw_qr_screen()
             return
         cols, rows = self.size()
+        prev_cols, prev_rows = self.cols, self.rows
         if force or (cols, rows) != (self.cols, self.rows):
             self.cols, self.rows = cols, rows
-            top = self.region_top()
-            sys.stdout.write(f"\x1b[r\x1b[1;{top}r")
-            sys.stdout.flush()
         out = []
         if self.mode != "tail":
+            menu_max_items = max(2, min(6, (rows - 5) // 2))
+            mlines = self._build_menu_lines(max(20, cols - 2), menu_max_items)
+            menu_h = len(mlines)
+            old_menu_h = int(getattr(self, "_menu_drawn_h", 0))
+            top = max(3, rows - 2 - menu_h)
             sep_row = rows - 1
+            in_row = rows
+            # 同步滚动区底部边界（菜单出现时把滚动区收短，菜单收起后恢复）
+            if force or top != self.region_top() or (cols, rows) != (prev_cols, prev_rows) or menu_h != old_menu_h:
+                out.append(f"\x1b[r\x1b[1;{top}r")
+            # 清理旧菜单与新菜单占用的所有行，防止高度收缩时留下残字
+            for r in range(max(1, sep_row - max(old_menu_h, menu_h)), sep_row):
+                out.append(f"\x1b[{r};1H\x1b[K")
+            for i, mline in enumerate(mlines):
+                r = sep_row - menu_h + i
+                if r >= 1:
+                    out.append(f"\x1b[{r};1H" + mline)
+            self._menu_drawn_h = menu_h
             in_row = rows
             prompt = f"{self.cwd}> " if self.mode == "locked" else f"PS {self.cwd}> "
             prompt_color = "\x1b[0m" if self.mode == "locked" else "\x1b[93m"
@@ -1410,12 +1545,25 @@ class TerminalUI:
             else:
                 # ---- 普通聊天 / 警戒 / 只读流 ----
                 if ch == "\t" or ch == "<TAB>":
-                    if self.mode != "locked":
-                        self._open_picker_local()
-                    action = "picker_bg_fetch"
+                    m_items = self._menu_matches() if self.mode == "normal" else []
+                    if m_items:
+                        # 补全菜单打开时 Tab 优先补全指令到输入框（不打开选择器）
+                        it = m_items[min(self.menu_sel, len(m_items) - 1)]
+                        self._apply_menu_completion(it, add_space=True)
+                        self.draw_bottom()
+                        action = None
+                    else:
+                        if self.mode != "locked":
+                            self._open_picker_local()
+                        action = "picker_bg_fetch"
 
                 elif ch.startswith("<") and ch.endswith(">"):
-                    if ch == "<F2>":
+                    if ch in ("<UP>", "<DOWN>"):
+                        m_items = self._menu_matches() if self.mode == "normal" else []
+                        if m_items:
+                            self.menu_sel = (self.menu_sel + (1 if ch == "<DOWN>" else -1)) % len(m_items)
+                            self.draw_bottom()
+                    elif ch == "<F2>":
                         if self.mode == "normal":
                             self.switch_rel(1)
                             action = "load_history"
@@ -1458,10 +1606,16 @@ class TerminalUI:
                     elif ch == "<DEL>":
                         if self.mode != "tail":
                             self.inp.delete()
+                            self.menu_sel = 0
+                            self.menu_closed = False
                             self.draw_bottom()
 
                 elif ch == "\x1b":
-                    if self.mode in ("normal", "tail"):
+                    # 补全菜单打开时，第一次 Esc 只收起菜单（再按一次才是老板键）
+                    if self.mode == "normal" and self._menu_active():
+                        self.menu_closed = True
+                        self.draw_bottom()
+                    elif self.mode in ("normal", "tail"):
                         self.enter_locked()
 
                 elif ch == "\x1c":  # Ctrl+\ 万能备用键
@@ -1479,20 +1633,44 @@ class TerminalUI:
                 elif self.mode != "tail":
                     if ch in ("\r", "\n"):
                         val = self.inp.text
-                        self.inp.clear()
-                        if self.mode == "locked":
-                            if val.strip() == self.unlock_code:
-                                self.exit_locked()
+                        m_items = self._menu_matches() if self.mode == "normal" else []
+                        if m_items and self.mode != "locked":
+                            it = m_items[min(self.menu_sel, len(m_items) - 1)]
+                            typed = val.strip().lower()
+                            if typed == it["cmd"] or not it["takes_arg"]:
+                                # 精确匹配，或选中的是无参指令：直接执行
+                                val = it["cmd"] if typed != it["cmd"] else val
+                                self.inp.clear()
+                                self.menu_sel = 0
+                                self.menu_closed = False
+                                action = "normal_input"
+                                arg = val
                             else:
-                                self.fake_shell(val)
+                                # 带参数指令的部分匹配：补全成「指令 」放进输入框，接着填参数（绝不误发）
+                                self._apply_menu_completion(it, add_space=True)
+                                self.draw_bottom()
+                                action = None
                         else:
-                            action = "normal_input"
-                            arg = val
+                            self.inp.clear()
+                            self.menu_sel = 0
+                            self.menu_closed = False
+                            if self.mode == "locked":
+                                if val.strip() == self.unlock_code:
+                                    self.exit_locked()
+                                else:
+                                    self.fake_shell(val)
+                            else:
+                                action = "normal_input"
+                                arg = val
                     elif ch in ("\x08", "\x7f"):
                         self.inp.backspace()
+                        self.menu_sel = 0
+                        self.menu_closed = False
                         self.draw_bottom()
                     elif ord(ch[0]) >= 32:
                         self.inp.insert(ch)
+                        self.menu_sel = 0
+                        self.menu_closed = False
                         self.draw_bottom()
 
         # ================= 锁外执行网络动作 =================

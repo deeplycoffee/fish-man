@@ -466,5 +466,106 @@ class RecallMentionStorageTests(unittest.TestCase):
             b.hist_store.close()
 
 
+class CommandMenuTests(unittest.TestCase):
+    def make_ui(self):
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.cols, ui.rows = 100, 30
+        # 避免单测向 stdout 画菜单或触发联网
+        ui.draw_bottom = lambda force=False: None
+        ui.write_lines = lambda *a, **kw: None
+        return ui
+
+    def test_match_prefix_alias_and_rules(self):
+        all_m = tui.compute_cmd_matches("/")
+        self.assertGreaterEqual(len(all_m), 20)
+        self.assertTrue(all(x["cmd"].startswith("/") for x in all_m))
+        st = tui.compute_cmd_matches("/st")
+        self.assertEqual(st[0]["cmd"], "/status")
+        em = tui.compute_cmd_matches("/em")
+        self.assertEqual(em[0]["cmd"], "/emoji")  # 别名 /em 命中
+        self.assertEqual(tui.compute_cmd_matches("hello"), [])
+        self.assertEqual(tui.compute_cmd_matches("/不存在xyz"), [])
+        # 所有目录指令确实在 handle_normal_input 里有实现（抽查核心新指令）
+        for name in ("/search", "/recall", "/pin", "/status", "/face", "/emoji"):
+            self.assertTrue(any(c["cmd"] == name for c in tui.compute_cmd_matches(name)))
+
+    def test_menu_active_conditions(self):
+        ui = self.make_ui()
+        ui.inp.insert("/")
+        self.assertTrue(ui._menu_active())
+        ui.inp.insert("g ")
+        self.assertFalse(ui._menu_active())  # 输入参数时空格后不再弹指令菜单
+        ui2 = self.make_ui()
+        ui2.blind = True
+        ui2.inp.insert("/st")
+        self.assertFalse(ui2._menu_active())  # 盲打模式不弹指令提示
+
+    def test_tab_completes_instead_of_picker(self):
+        ui = self.make_ui()
+        ui.inp.insert("/sta")
+        ui.handle_key("\t")
+        self.assertEqual(ui.inp.text, "/status")
+        self.assertEqual(ui.mode, "normal")  # 没有因为 Tab 打开会话选择器
+        self.assertFalse(ui.inp.text.endswith(" "))  # 无参指令补全不加空格
+
+    def test_enter_no_arg_executes_and_arg_completes(self):
+        ui = self.make_ui()
+        executed = []
+        ui.handle_normal_input = lambda s: executed.append(s)
+        ui.inp.insert("/sta")
+        ui.handle_key("\r")
+        self.assertEqual(executed, ["/status"])
+        self.assertEqual(ui.inp.text, "")
+
+        # 带参指令部分匹配 Enter 只补全不执行
+        ui.inp.insert("/sea")
+        ui.handle_key("\r")
+        self.assertEqual(executed, ["/status"])
+        self.assertEqual(ui.inp.text, "/search ")
+        # 继续输关键词回车后正常走 handle_normal_input
+        ui.inp.insert("哈哈")
+        ui.handle_key("\r")
+        self.assertEqual(executed, ["/status", "/search 哈哈"])
+
+    def test_arrows_select_and_esc_dismisses_menu_only(self):
+        ui = self.make_ui()
+        ui.inp.insert("/")
+        m0 = ui._menu_matches()
+        self.assertGreater(len(m0), 2)
+        ui.handle_key("<DOWN>")
+        self.assertEqual(ui.menu_sel, 1)
+        ui.handle_key("<UP>")
+        self.assertEqual(ui.menu_sel, 0)
+        # 第一次 Esc 只收起菜单，不进入老板警戒态
+        ui.handle_key("\x1b")
+        self.assertEqual(ui.mode, "normal")
+        self.assertFalse(ui._menu_active())
+        # 再编辑输入菜单恢复；或者不按编辑再按 Esc 进入老板态
+        ui.handle_key("\x1b")
+        self.assertEqual(ui.mode, "locked")
+
+    def test_menu_render_lines_and_clear(self):
+        ui = self.make_ui()
+        ui.draw_bottom = tui.TerminalUI.draw_bottom.__get__(ui, tui.TerminalUI)  # 用真实绘制
+        ui.size = lambda: (100, 30)
+        import contextlib
+        buf = io.StringIO()
+        ui.inp.insert("/")
+        with contextlib.redirect_stdout(buf):
+            ui.draw_bottom(force=True)
+        self.assertGreater(ui._menu_drawn_h, 1)
+        self.assertEqual(ui.region_top(), 30 - 2 - ui._menu_drawn_h)
+        self.assertIn("/ls", buf.getvalue())
+        # 输入非斜杠后菜单收起，高度归 0 且输出含清行序列
+        buf2 = io.StringIO()
+        ui.inp.clear()
+        ui.inp.insert("hi")
+        with contextlib.redirect_stdout(buf2):
+            ui.draw_bottom()
+        self.assertEqual(ui._menu_drawn_h, 0)
+        self.assertIn("\x1b[K", buf2.getvalue())
+        self.assertEqual(ui.region_top(), 28)
+
+
 if __name__ == "__main__":
     unittest.main()
