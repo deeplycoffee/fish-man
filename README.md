@@ -1,8 +1,16 @@
 # fish-man · 摸鱼终端
 
-> 把 QQ 群聊与私聊伪装成 **真实终端日志流** —— 没有头像、没有气泡；群友昵称只显示前 4 个字、正文一律普通白字，默认 `/scene log` 让聊天行与周围日志使用**同一套日志模板**，消息之间穿插按真实频次加权的服务器日志（白/灰 80%+，绿约 9%，黄约 7%，红仅约 3%），历史记录由 **NapCat 缓存 + 本地 SQLite 存档**双源合并并按消息原时间线稀释。
+> 把 QQ 群聊与私聊伪装成 **真实服务器日志流** 的终端工具（对接 NapCat OneBot 11，纯 Python 标准库零依赖）。
+> 没有头像、没有气泡：群友昵称取前 4 个字、聊天正文一律普通白字，默认 `/scene log` 让聊天行与周围日志使用**完全一致的日志模板**（时间戳、线程/logger 风格统一），中间穿插按真实频次加权的服务器日志（白/灰 80%+、绿约 9%、黄约 7%、红仅约 3%），历史消息也在原时间线上被日志稀释。
 
-**English TL;DR:** `fish-man` disguises QQ chat (via NapCat OneBot 11) as realistic developer terminal logs. Chat bodies stay plain white with 4-character nicknames, interleaved with weighted real-format logs (mostly plain/gray INFO and HTTP access logs, occasional green OK, sparse yellow WARN, very rare red ERROR with dim stack frames). Historical messages are diluted with the same logs when fetched. Includes a **Tab session manager** with **unread badges and unread-first sorting**, auto history loading, **QR login inside the terminal** with **auto quick-login on next launch**, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
+**核心特性**：
+- **像日志不像聊天**：实时消息前后穿插真实格式日志；支持 `/` 输入实时补全菜单、长消息自动折行、`/scene` 多载体切换。
+- **Tab 会话管理器**：`[置顶]` + QQ 最近活跃排序（`/get_recent_contact` 校准并显示活跃时间）、`[未读N]` 与 `[有人@你]` 黄色徽标及预览、打字筛选；`Ctrl+R` 一键同步群/好友。
+- **本地 SQLite 历史存档**：收发消息自动落盘合并远端缓存；**群友撤回原话保留并标「已撤回」**；支持 `/search` 全文搜索、自动清理与 WAL 收缩。
+- **被 @ 提醒与表情**：被 `@` 时上方多出黄色 `WARN` 日志提醒；直接发 Unicode emoji，支持 `/face` 发 244 种 QQ 原生小黄脸、收表情自动映射 emoji。
+- **登录与老板键**：终端内直接扫码（`/qr`）+ 下次启动免扫码恢复；`Esc` 一秒切到假 pytest 报错 + 假 CMD 警戒终端；支持保护群二次确认、`/recall` 撤回、`/status` 健康自检；NapCat 单实例防弹窗。
+
+**English TL;DR:** `fish-man` disguises QQ group/direct chats (via NapCat OneBot 11) as realistic server terminal logs inside VS Code's integrated terminal. Chat bodies stay plain white (4-char nicknames) in the exact same log template as surrounding weighted logs (mostly plain/gray INFO & HTTP access logs, sparse yellow WARN, very rare red ERROR). Features a **Tab session picker** (pinning, activity-order sorting with timestamps, unread and @me badges), **SQLite local archive** (recalled messages keep their original text marked as recalled, full-text `/search`), **terminal-embedded QR login** with auto quick-login recovery, `/` command autocomplete, emoji & native QQ stickers, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-brightgreen.svg)
@@ -15,7 +23,9 @@
 
 ## 🖼️ 界面预览
 
-**1. 实机运行截图（VS Code 集成终端内直接运行 `tui.py`：上方是项目代码，下方日志流里自然夹着白字消息、`@我` 提醒与撤回留档标记）**
+### 实机运行截图
+
+**1. 实机运行（VS Code 集成终端内直接运行 `tui.py`：上方是项目代码，下方日志流里自然夹着白字消息、`@我` 提醒与撤回留档标记）**
 
 ![VS Code 实机运行效果](docs/screenshot-real-vscode.png)
 
@@ -23,13 +33,29 @@
 
 ![实机双向聊天效果](docs/screenshot-real-chat.png)
 
-**3. 按下 `Tab` 会话管理器（VS Code 实机风格渲染 · 合成演示数据：置顶在前，其余按最近活跃排序；`[有人@你]`、`[未读N]` 黄色高亮带预览与最后活跃时间）**
+### VS Code 实机风格功能预览（真实程序 ANSI 渲染 + 合成演示数据）
+
+**3. 按下 `Tab` 会话管理器（`[置顶]` 在前、其余按最近活跃排序并带时间；`[有人@你]`、`[未读N]` 黄色高亮显示预览）**
 
 ![Tab 会话管理器预览](docs/screenshot-picker.png)
 
-**4. 首次登录扫码（VS Code 实机风格渲染 · 演示用合成矩阵非真实凭证：`/qr` 直接在终端画二维码，扫码确认后自动登录并记忆账号）**
+**4. 首次登录扫码（`/qr` 直接在终端内画二维码，不弹浏览器；扫码确认后自动登录并记忆账号；图中二维码为合成演示矩阵，非真实凭证）**
 
 ![首次登录终端扫码预览](docs/screenshot-login.png)
+
+### 场景与功能示意图
+
+**5. 默认 `/scene log` 同模板日志流示意（聊天行与周围日志同格式，按频次加权 5 色，聊天正文纯白）**
+
+![日志流场景](docs/screenshot-sql.png)
+
+**6. Tab 会话管理器示意图**
+
+![会话与登录管理](docs/screenshot-manager.png)
+
+**7. 本地历史存档搜索 + emoji 速查 + `/status` 健康自检示意**
+
+![历史搜索与自检](docs/screenshot-download.png)
 
 ---
 
