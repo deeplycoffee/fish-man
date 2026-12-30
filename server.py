@@ -1,0 +1,577 @@
+# -*- coding: utf-8 -*-
+"""
+pytest-moyu 本地桥接后端（纯 Python 标准库，无需 pip 安装任何包）
+
+链路：
+  NapCatQQ (HTTP 客户端上报) --POST--> http://127.0.0.1:8765/onebot
+  网页前端 --POST /api/send--> server.py --HTTP POST--> NapCatQQ (HTTP 服务端)
+
+设计要点：
+  - 真实群号 / QQ 号 / 昵称只留在后端，返回给网页的只有 session_index 和伪模块名。
+  - 图片默认绝不传给网页渲染，只显示 [图片] 文本；原图 URL 存内存，按需 /last-img 复制。
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+
+MODULE_POOL = [
+    "auth_service", "order_core", "cache_redis", "pay_channel", "user_repo",
+    "api_gateway", "task_worker", "db_pool", "risk_guard", "metrics_agent",
+    "session_mgr", "token_signer", "mq_producer", "sql_builder", "cfg_loader",
+    "rate_limiter", "es_indexer", "oss_client", "sms_gateway", "cron_sched",
+    "stock_ledger", "invoice_svc", "coupon_engine", "notify_hub", "audit_log",
+    "route_planner", "shard_router", "lock_guard", "id_generator", "sso_client",
+]
+
+FAKE_TEST_FILES = [
+    "tests/test_auth.py", "tests/test_order_flow.py", "tests/test_pay_channel.py",
+    "tests/test_cache_layer.py", "tests/test_user_repo.py", "tests/test_task_queue.py",
+    "tests/test_gateway_api.py", "tests/test_risk_guard.py", "tests/test_metrics.py",
+    "tests/test_inventory.py", "tests/test_settlement.py", "tests/test_sms_notify.py",
+]
+
+CQ_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,[^\]]*)?\]")
+
+
+def load_config():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.setdefault("listen_host", "127.0.0.1")
+    cfg.setdefault("listen_port", 8765)
+    cfg.setdefault("onebot_http_url", "http://127.0.0.1:3000")
+    cfg.setdefault("onebot_access_token", "")
+    cfg.setdefault("fake_cwd", "D:\\projects\\order-service")
+    cfg.setdefault("page_title", "pytest - test session")
+    cfg.setdefault("boss_unlock_code", "moyu")
+    cfg.setdefault("fake_log_enabled", True)
+    cfg.setdefault("fake_log_min_sec", 4)
+    cfg.setdefault("fake_log_max_sec", 9)
+    cfg.setdefault("show_self_sent", True)
+    cfg.setdefault("max_messages", 400)
+    cfg.setdefault("module_aliases", {})
+    cfg.setdefault("sessions", [])
+    return cfg
+
+
+
+
+class BridgeState:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.messages = deque(maxlen=int(cfg["max_messages"]))
+        self.seq = 0
+        self.sessions = []  # [{index, type, id, fake_path}]
+        self.last_image_url = ""
+        self.recent_sent = deque(maxlen=50)  # [(text, ts)] 防止自发消息回显重复
+        self.demo_running = False
+        self.demo_thread = None
+
+        for item in cfg["sessions"]:
+            t = item.get("type", "group")
+            tid = int(item.get("id", 0))
+            if tid:
+                self._ensure_session_locked(t, tid)
+
+    def _ensure_session_locked(self, stype, sid):
+        sid = int(sid)
+        for s in self.sessions:
+            if s["type"] == stype and s["id"] == sid:
+                return s["index"]
+        idx = len(self.sessions)
+        fake_path = FAKE_TEST_FILES[idx % len(FAKE_TEST_FILES)]
+        self.sessions.append({
+            "index": idx, "type": stype, "id": sid, "fake_path": fake_path
+        })
+        return idx
+
+    def ensure_session(self, stype, sid):
+        with self.lock:
+            return self._ensure_session_locked(stype, sid)
+
+    def get_session(self, idx):
+        with self.lock:
+            if 0 <= idx < len(self.sessions):
+                return self.sessions[idx]
+        return None
+
+    def nick_module(self, user_id, nickname=""):
+        aliases = self.cfg.get("module_aliases", {})
+        if str(user_id) in aliases:
+            return aliases[str(user_id)]
+        if nickname and nickname in aliases:
+            return aliases[nickname]
+        h = int(hashlib.md5(str(user_id).encode("utf-8")).hexdigest()[:8], 16)
+        return MODULE_POOL[h % len(MODULE_POOL)]
+
+    def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url=""):
+        idx = self.ensure_session(stype, sid)
+        if is_self:
+            mod = "req_out"
+        else:
+            mod = self.nick_module(sender_id, nickname)
+        now = time.localtime()
+        item = {
+            "seq": 0,
+            "time": time.strftime("%H:%M:%S", now),
+            "level": "DEBUG" if is_self else random.choice(["INFO", "INFO", "INFO", "WARN"]),
+            "module": mod,
+            "text": text,
+            "is_self": bool(is_self),
+            "session_index": idx,
+        }
+        if image_url:
+            self.last_image_url = image_url
+        with self.lock:
+            self.seq += 1
+            item["seq"] = self.seq
+            self.messages.append(item)
+            last_seq = self.seq
+        return item, last_seq
+
+    def poll(self, after_seq):
+        with self.lock:
+            msgs = [m for m in self.messages if m["seq"] > after_seq]
+            return {
+                "messages": msgs,
+                "last_seq": self.seq,
+                "sessions_count": len(self.sessions),
+            }
+
+    def clear(self):
+        with self.lock:
+            self.messages.clear()
+            return self.seq
+
+    def public_sessions(self):
+        with self.lock:
+            return [
+                {"index": s["index"], "type": s["type"], "fake_path": s["fake_path"]}
+                for s in self.sessions
+            ]
+
+    def extract_text(self, ev):
+        msg = ev.get("message")
+        parts = []
+        img_url = ""
+        if isinstance(msg, list):
+            for seg in msg:
+                t = seg.get("type", "")
+                d = seg.get("data", {}) or {}
+                if t == "text":
+                    parts.append(str(d.get("text", "")))
+                elif t == "image":
+                    parts.append("[图片]")
+                    if d.get("url"):
+                        img_url = d["url"]
+                    elif d.get("file") and str(d["file"]).startswith("http"):
+                        img_url = d["file"]
+                elif t == "face":
+                    parts.append("[表情]")
+                elif t == "at":
+                    parts.append("@user")
+                elif t == "record":
+                    parts.append("[语音]")
+                elif t == "video":
+                    parts.append("[视频]")
+                elif t == "json":
+                    parts.append("[卡片]")
+                elif t == "reply":
+                    pass
+                else:
+                    parts.append(f"[{t or 'msg'}]")
+        else:
+            raw = ev.get("raw_message", "")
+            raw = str(raw) if raw is not None else ""
+            if not raw and isinstance(msg, str):
+                raw = msg
+            def repl(m):
+                mm = m.group(1)
+                return {
+                    "image": "[图片]", "face": "[表情]", "record": "[语音]",
+                    "video": "[视频]", "file": "[文件]", "at": "@user",
+                }.get(mm, "[msg]")
+            if "image" in raw and "[CQ:" in raw:
+                m = re.search(r"\[CQ:image,[^\]]*url=([^,\]]+)", raw)
+                if m:
+                    img_url = m.group(1)
+            parts.append(re.sub(r"\[CQ:([a-zA-Z0-9_]+)(?:,[^\]]*)?\]", repl, raw))
+        text = "".join(parts)
+        text = re.sub(r"\s*\n+\s*", " / ", text).strip()
+        return text, img_url
+
+    def handle_onebot_event(self, ev):
+        if not isinstance(ev, dict):
+            return
+        ptype = ev.get("post_type")
+        if ptype not in ("message", "message_sent"):
+            return
+        self_id = str(ev.get("self_id", ""))
+        sender_id = str(ev.get("user_id", ""))
+        is_self = (ptype == "message_sent") or (self_id and sender_id == self_id)
+        text, img_url = self.extract_text(ev)
+        if not text:
+            return
+
+        # 去重：如果是刚通过本工具 API 发出的消息，跳过上报回显
+        now_ts = time.time()
+        with self.lock:
+            self.recent_sent = deque(
+                [(t, ts) for (t, ts) in self.recent_sent if now_ts - ts < 15],
+                maxlen=50,
+            )
+            if is_self:
+                for (t, _ts) in self.recent_sent:
+                    if t == text:
+                        return
+
+        mtype = ev.get("message_type", "group")
+        if mtype == "group":
+            stype = "group"
+            sid = ev.get("group_id")
+        elif mtype == "private":
+            stype = "private"
+            sid = ev.get("user_id")
+        else:
+            return
+        if not sid:
+            return
+        sender = ev.get("sender", {}) or {}
+        nickname = sender.get("card") or sender.get("nickname") or ""
+        self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url)
+
+    def call_onebot(self, endpoint, payload):
+        base = self.cfg["onebot_http_url"].rstrip("/")
+        url = base + endpoint
+        data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        token = self.cfg.get("onebot_access_token", "")
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"无法连接 NapCat HTTP 服务端 ({base})：{e}")
+        try:
+            j = json.loads(body)
+        except ValueError:
+            raise RuntimeError("NapCat 返回了非 JSON 内容，请检查 HTTP 服务端地址")
+        if isinstance(j, dict) and j.get("retcode") not in (0, None):
+            raise RuntimeError(f"NapCat 发送失败 retcode={j.get('retcode')} {j.get('wording', '')}")
+        return j
+
+    def send_message(self, stype, sid, text):
+        sid = int(sid)
+        if not sid:
+            raise RuntimeError("目标号码/群号无效")
+        segs = [{"type": "text", "data": {"text": text}}]
+        if stype == "group":
+            self.call_onebot("/send_group_msg", {"group_id": sid, "message": segs})
+        else:
+            self.call_onebot("/send_private_msg", {"user_id": sid, "message": segs})
+        with self.lock:
+            self.recent_sent.append((text, time.time()))
+        self.push_message(stype, sid, sid, "", text, is_self=True)
+
+    # ---------------- 本地演示模式（不连 QQ 也能测试界面和老板键） ----------------
+    def start_demo(self):
+        with self.lock:
+            if self.demo_running:
+                return
+            self.demo_running = True
+        # 建一个专门的演示会话（id 用负数段避免和真实群混淆）
+        idx = self.ensure_session("demo", -1001)
+        self.demo_thread = threading.Thread(target=self._demo_loop, daemon=True)
+        self.demo_thread.start()
+        return idx
+
+    def stop_demo(self):
+        with self.lock:
+            self.demo_running = False
+
+    def _demo_loop(self):
+        demos = [
+            ("10101", "auth_service", "这需求谁提的，周五下班前又要改"),
+            ("10202", "cache_redis", "笑死，产品自己都没想清楚逻辑"),
+            ("10303", "pay_channel", "先别发版，我这边回滚一下配置"),
+            ("10101", "auth_service", "刚看了下日志，回调超时率有点高"),
+            ("10404", "task_worker", "晚上要不要吃个饭再弄，反正也跑不完"),
+        ]
+        i = 0
+        while True:
+            with self.lock:
+                if not self.demo_running:
+                    return
+            uid, mod, txt = demos[i % len(demos)]
+            self.push_message("demo", -1001, uid, mod, txt, is_self=False)
+            i += 1
+            time.sleep(random.uniform(3, 6))
+
+
+STATE = None
+FAKE_TICK_REPLIES = [
+    "收到", "我先看下日志", "哈哈确实", "晚点同步你结果", "稍等，在改这块", "回头对齐一下",
+]
+
+
+def call_napcat_public(endpoint):
+    cfg = STATE.cfg
+    base = cfg["onebot_http_url"].rstrip("/")
+    url = base + endpoint
+    headers = {}
+    token = cfg.get("onebot_access_token", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        # 控制台不输出请求日志，保持后端黑窗口干净低调
+        pass
+
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            html_path = os.path.join(BASE_DIR, "index.html")
+            with open(html_path, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/api/health":
+            self._send_json({"ok": True, "ts": time.time()})
+            return
+
+        if path == "/api/bootstrap":
+            self._send_json({
+                "ok": True,
+                "fake_cwd": STATE.cfg["fake_cwd"],
+                "page_title": STATE.cfg["page_title"],
+                "boss_unlock_code": STATE.cfg["boss_unlock_code"],
+                "fake_log_enabled": STATE.cfg["fake_log_enabled"],
+                "fake_log_min_sec": float(STATE.cfg["fake_log_min_sec"]),
+                "fake_log_max_sec": float(STATE.cfg["fake_log_max_sec"]),
+                "show_self_sent": STATE.cfg["show_self_sent"],
+                "sessions": STATE.public_sessions(),
+                "last_seq": STATE.seq,
+            })
+            return
+
+        if path == "/api/poll":
+            after = int(qs.get("after", ["0"])[0])
+            r = STATE.poll(after)
+            r["ok"] = True
+            r["sessions"] = STATE.public_sessions()
+            self._send_json(r)
+            return
+
+        if path == "/api/last_image":
+            self._send_json({"ok": True, "url": STATE.last_image_url})
+            return
+
+        self._send_json({"ok": False, "error": "not found"}, 404)
+
+    def do_OPTIONS(self):
+        self.send_response(403)
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        # 防止其他网页跨站对本机桥接口发 POST（OneBot 上报来自本机服务端程序，无 Origin 头）
+        if path.startswith("/api/") and self.headers.get("X-Moyu-Client") != "1":
+            self._send_json({"ok": False, "error": "forbidden"}, 403)
+            return
+
+        body = self._read_json()
+
+        if path == "/onebot" or path == "/onebot/":
+            STATE.handle_onebot_event(body)
+            self._send_json({"status": "ok", "retcode": 0})
+            return
+
+        if path == "/api/session":
+            stype = body.get("type", "group")
+            try:
+                sid = int(body.get("id", 0))
+            except Exception:
+                sid = 0
+            if not sid:
+                self._send_json({"ok": False, "error": "invalid target id"}, 400)
+                return
+            idx = STATE.ensure_session(stype, sid)
+            s = STATE.get_session(idx)
+            self._send_json({
+                "ok": True,
+                "session_index": idx,
+                "session": {"index": idx, "type": s["type"], "fake_path": s["fake_path"]},
+            })
+            return
+
+        if path == "/api/send":
+            text = str(body.get("text", "")).strip()
+            if not text:
+                self._send_json({"ok": False, "error": "empty text"}, 400)
+                return
+
+            stype = body.get("type", "group")
+            sid = body.get("id", 0)
+            session_index = body.get("session_index")
+            if session_index is not None:
+                s = STATE.get_session(int(session_index))
+                if not s:
+                    self._send_json({"ok": False, "error": "invalid session_index"}, 400)
+                    return
+                stype, sid = s["type"], s["id"]
+            else:
+                try:
+                    sid = int(sid)
+                except Exception:
+                    self._send_json({"ok": False, "error": "invalid target id"}, 400)
+                    return
+                if not sid:
+                    self._send_json({"ok": False, "error": "target id is required"}, 400)
+                    return
+                session_index = STATE.ensure_session(stype, sid)
+
+            # 演示会话不发 NapCat，直接本地回显并模拟一条回复
+            if stype == "demo":
+                STATE.push_message("demo", int(sid), int(sid), "", text, is_self=True)
+                if STATE.demo_running:
+                    demo_sid = int(sid)
+
+                    def reply_later():
+                        time.sleep(random.uniform(1.2, 3.0))
+                        with STATE.lock:
+                            alive = STATE.demo_running
+                        if alive:
+                            STATE.push_message("demo", demo_sid, 10101, "auth_service",
+                                               random.choice(FAKE_TICK_REPLIES), is_self=False)
+                    threading.Thread(target=reply_later, daemon=True).start()
+                self._send_json({"ok": True, "session_index": session_index})
+                return
+
+            try:
+                STATE.send_message(stype, sid, text)
+                self._send_json({"ok": True, "session_index": session_index})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 502)
+            return
+
+        if path == "/api/clear":
+            seq = STATE.clear()
+            self._send_json({"ok": True, "last_seq": seq})
+            return
+
+        if path == "/api/demo":
+            action = body.get("action", "start")
+            if action == "start":
+                idx = STATE.start_demo()
+                self._send_json({"ok": True, "session_index": idx})
+            else:
+                STATE.stop_demo()
+                self._send_json({"ok": True})
+            return
+
+        self._send_json({"ok": False, "error": "not found"}, 404)
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+def main():
+    global STATE
+    parser = argparse.ArgumentParser(description="pytest-moyu local bridge")
+    parser.add_argument("--groups", action="store_true", help="列出 QQ 群列表（用于找群号填 config.json）")
+    parser.add_argument("--friends", action="store_true", help="列出好友列表（用于找 QQ 号）")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    STATE = BridgeState(cfg)
+
+    if args.groups:
+        j = call_napcat_public("/get_group_list")
+        for g in j.get("data", []):
+            print(f"{g.get('group_id')}\t{g.get('group_name')}\t({g.get('member_count')}人)")
+        return
+    if args.friends:
+        j = call_napcat_public("/get_friend_list")
+        for u in j.get("data", []):
+            print(f"{u.get('user_id')}\t{u.get('nickname')}\t{u.get('remark') or ''}")
+        return
+
+    server = QuietThreadingHTTPServer(
+        (cfg["listen_host"], int(cfg["listen_port"])), Handler
+    )
+    print("=" * 64)
+    print("  pytest session runner (local bridge)")
+    print(f"  listening: http://{cfg['listen_host']}:{cfg['listen_port']}")
+    print(f"  onebot http backend: {cfg['onebot_http_url']}")
+    print("  report url for NapCat HTTP client: http://{}:{}/onebot".format(
+        cfg["listen_host"], cfg["listen_port"]))
+    print("  (chat content is never printed in this console)")
+    print("=" * 64)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,25 @@
+{
+  "name": "pytest-task-runner",
+  "displayName": "Pytest Task Runner",
+  "description": "Run pytest test suites in an integrated output view",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "pytestTaskRunner.runSuite",
+        "title": "Run pytest tests (Verbose)"
+      },
+      {
+        "command": "pytestTaskRunner.runVerboseTab",
+        "title": "Python: Run Current File Tests"
+      }
+    ]
+  }
+}

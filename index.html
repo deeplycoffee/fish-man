@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'none'; font-src 'none'">
+<title>pytest - test session</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%230c0c0c'/%3E%3Ctext x='6' y='22' font-family='monospace' font-size='15' fill='%23cccccc'%3E%26gt;_%3C/text%3E%3C/svg%3E">
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: #0c0c0c; color: #cccccc;
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", "Microsoft YaHei", monospace;
+    font-size: 13.5px; line-height: 1.55; overflow: hidden;
+  }
+  #log {
+    position: absolute; top: 0; left: 0; right: 0; bottom: 34px;
+    overflow-y: auto; padding: 10px 14px 8px 14px; white-space: pre-wrap;
+    word-break: break-all; user-select: text;
+  }
+  #log::-webkit-scrollbar { width: 10px; }
+  #log::-webkit-scrollbar-track { background: #0c0c0c; }
+  #log::-webkit-scrollbar-thumb { background: #333; border-radius: 5px; }
+  .line { margin: 0; min-height: 20px; }
+  .t { color: #777; }
+  .lv-INFO { color: #9cdcfe; }
+  .lv-WARN { color: #dcdcaa; }
+  .lv-DEBUG { color: #4ec9b0; }
+  .lv-ERR { color: #f44747; }
+  .lv-PASS { color: #4ec9b0; font-weight: normal; }
+  .mod { color: #c586c0; }
+  .self { color: #9cdcfe; }
+  .dim { color: #858585; }
+  .cmd { color: #cccccc; }
+  #inputbar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 34px;
+    display: flex; align-items: center; padding: 0 14px; background: #0c0c0c;
+    border-top: 1px solid #1c1c1c;
+  }
+  #prompt { color: #dcdcaa; white-space: nowrap; margin-right: 8px; font-size: 13px; }
+  #inp {
+    flex: 1; background: transparent; border: none; outline: none; color: #cccccc;
+    font-family: inherit; font-size: 13.5px; padding: 4px 0; caret-color: #cccccc;
+  }
+  #inp.blind { filter: blur(5px); }
+  body.tail #inputbar { display: none; }
+  body.tail #log { bottom: 0; }
+  .blind-badge {
+    color: #dcdcaa; font-size: 11px; margin-left: 8px; user-select: none; display: none;
+  }
+</style>
+</head>
+<body>
+<div id="log"></div>
+<div id="inputbar">
+  <span id="prompt">PS D:\projects\order-service&gt;</span>
+  <input id="inp" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+  <span id="blindBadge" class="blind-badge">[debug]</span>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  const logEl = document.getElementById("log");
+  const inp = document.getElementById("inp");
+  const promptEl = document.getElementById("prompt");
+  const blindBadge = document.getElementById("blindBadge");
+
+  let cfg = null;
+  let mode = "normal";        // normal | locked | tail
+  let blind = false;
+  let activeSession = -1;     // 当前会话 index（-1 表示只看默认/全部）
+  let sessions = [];
+  let lastSeq = 0;
+  let lastBackendSeq = 0;
+  let hiddenBacklog = [];     // 老板键期间后台收到的消息暂存
+  let fakeTimer = null;
+  let tailTimer = null;
+
+  const FAKE_MODULES = [
+    "sqlalchemy.engine", "uvicorn.access", "celery.worker", "httpx", "redis.pool",
+    "gunicorn.error", "asyncio.loop", "django.db", "apscheduler", "pymysql.cursors",
+  ];
+
+  const FAKE_NOISE = [
+    "SELECT count(*) FROM t_order WHERE status = 1",
+    "cache hit ratio: 0.94 (hits=8123, misses=486)",
+    "heartbeat ok, workers=8, queue_lag=12ms",
+    "connection pool checkout: 3ms (pool_size=20)",
+    "GET /api/v1/health 200 OK 1.8ms",
+    "flush buffer to es index=logs-2026-12-30",
+    "task heartbeat acknowledged by broker",
+    "UPDATE session SET last_seen = now() WHERE expired = 0",
+    "gc pause 14ms (gen2 collections=2)",
+    "metrics scrape completed in 6ms",
+  ];
+
+  const FAKE_TESTS = [
+    "tests/test_auth.py::test_token_refresh",
+    "tests/test_order.py::test_create_order",
+    "tests/test_order.py::test_cancel_timeout",
+    "tests/test_cache.py::test_eviction_policy",
+    "tests/test_pay.py::test_callback_sign",
+    "tests/test_repo.py::test_query_pagination",
+    "tests/test_queue.py::test_retry_backoff",
+    "tests/test_api.py::test_rate_limit_header",
+  ];
+
+  function nowStr() {
+    const d = new Date();
+    return [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map(x => String(x).padStart(2, "0")).join(":");
+  }
+
+  function nearBottom() {
+    return (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 90;
+  }
+
+  function scrollBottom(force) {
+    if (force || nearBottom()) logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function addLine(parts, forceScroll) {
+    if (typeof parts === "string") parts = [parts];
+    const div = document.createElement("div");
+    div.className = "line";
+    parts.forEach(p => {
+      if (typeof p === "string") {
+        div.appendChild(document.createTextNode(p));
+      } else {
+        const s = document.createElement("span");
+        if (p.cls) s.className = p.cls;
+        s.textContent = p.text;
+        div.appendChild(s);
+      }
+    });
+    logEl.appendChild(div);
+    while (logEl.children.length > 800) logEl.removeChild(logEl.firstChild);
+    scrollBottom(forceScroll);
+  }
+
+  function fakeTestLine() {
+    const t = FAKE_TESTS[Math.floor(Math.random() * FAKE_TESTS.length)];
+    const pct = Math.floor(Math.random() * 99);
+    const r = Math.random();
+    const status = r < 0.93 ? "PASSED" : (r < 0.98 ? "SKIPPED" : "XFAIL");
+    addLine([
+      t + " ",
+      { cls: "lv-PASS", text: status },
+      { cls: "dim", text: " [" + pct + "%]" },
+    ]);
+  }
+
+  function fakeNoiseLine() {
+    const m = FAKE_MODULES[Math.floor(Math.random() * FAKE_MODULES.length)];
+    const body = FAKE_NOISE[Math.floor(Math.random() * FAKE_NOISE.length)];
+    const lv = Math.random() < 0.85 ? "INFO" : "DEBUG";
+    addLine([
+      { cls: "t", text: nowStr() },
+      " [",
+      { cls: lv === "INFO" ? "lv-INFO" : "lv-DEBUG", text: lv.padEnd(5) },
+      "] [",
+      { cls: "mod", text: m },
+      "] ",
+      { cls: "", text: body },
+    ]);
+  }
+
+  function emitOneFake() {
+    if (Math.random() < 0.55) fakeTestLine();
+    else fakeNoiseLine();
+  }
+
+  function scheduleFakeLogs() {
+    if (fakeTimer) clearTimeout(fakeTimer);
+    const loop = () => {
+      const delay = (cfg.fake_log_min_sec + Math.random() * (cfg.fake_log_max_sec - cfg.fake_log_min_sec)) * 1000;
+      fakeTimer = setTimeout(() => {
+        if (mode === "normal" && cfg.fake_log_enabled) {
+          const n = 1 + (Math.random() < 0.35 ? 1 : 0);
+          for (let i = 0; i < n; i++) emitOneFake();
+        }
+        loop();
+      }, delay);
+    };
+    loop();
+  }
+
+  function headerLines() {
+    addLine([{ cls: "dim", text: "============================= test session starts =============================" }]);
+    addLine("platform win32 -- Python 3.12.4, pytest-8.2.2, pluggy-1.5.0");
+    addLine("plugins: anyio-4.4.0, asyncio-0.23.7, cov-5.0.0");
+    addLine([{ cls: "dim", text: "collected 48 items" }]);
+  }
+
+  function sessionFakePath(idx) {
+    const s = sessions.find(x => x.index === idx);
+    return s ? s.fake_path : "tests/test_smoke.py";
+  }
+
+  function renderChatMessage(m, forceScroll) {
+    const isSelf = m.is_self && cfg.show_self_sent;
+    const isSelfOff = m.is_self && !cfg.show_self_sent;
+    if (isSelfOff) return;
+    addLine([
+      { cls: "t", text: m.time },
+      " [",
+      { cls: isSelf ? "lv-DEBUG" : (m.level === "WARN" ? "lv-WARN" : "lv-INFO"), text: m.level.padEnd(5) },
+      "] [",
+      { cls: "mod", text: m.module },
+      "] " + (isSelf ? ">> " : ""),
+      { cls: isSelf ? "self" : "", text: m.text },
+    ], forceScroll);
+  }
+
+  function renderHelp() {
+    const lines = [
+      "本地伪装控制台说明（按 Esc 立即隐藏本说明并进入警戒模式）：",
+      "  直接打字 + 回车        : 发送 QQ 消息到当前会话",
+      "  Esc                    : 老板键 -> 切到纯 pytest 报错栈 + 假 PowerShell（敲命令只回假结果，绝不发 QQ）",
+      "                           解除警戒：在假 PowerShell 里输入暗号 [" + cfg.boss_unlock_code + "] 回车（屏幕不回显暗号）",
+      "  F8                     : 纯只读假日志流模式（隐藏输入框，狂滚测试日志）；再按 F8 恢复，按 Esc 进警戒态",
+      "  Alt+B                  : 盲打模式开关（输入文字毛玻璃模糊，中文输入法正常弹框，回车照常发送）",
+      "  Alt+C / /clear         : 阅后即焚清屏（连后端内存缓存一起清空）",
+      "  F2 / Shift+F2          : 切换下一个 / 上一个会话（屏幕只显示假的测试文件名，不显示群名）",
+      "  Alt+H                  : 只隐藏/显示底部输入行",
+      "  /g <群号> [消息]       : 切换到指定群并可选直接发送消息（群号只用于本地后端，不会留在屏幕）",
+      "  /p <QQ号> [消息]       : 切换到指定好友私聊并可选直接发送消息",
+      "  /u <序号>              : 切换到第 N 个会话（序号对应 /help 末尾列出的假测试文件）",
+      "  /back [条数]           : 回看当前会话最近 N 条消息（默认 15，用于清屏后找回上下文）",
+      "  /img                   : 把最近收到的图片链接复制到剪贴板（界面永远不内嵌显示图片）",
+      "  /demo                  : 开关本地演示消息（不连 QQ 也能测试聊天收发与所有老板键）",
+    ];
+    lines.forEach(s => addLine([{ cls: "lv-WARN", text: s }], true));
+    addLine("已注册会话序号:");
+    sessions.forEach(s => {
+      addLine("  [" + s.index + "] -> " + s.fake_path);
+    });
+  }
+
+  function fakePrompt() {
+    return "PS " + cfg.fake_cwd + ">";
+  }
+
+  function printFakeBanner(text) {
+    addLine([{ cls: "dim", text: text }], true);
+  }
+
+  function enterLocked() {
+    if (tailTimer) { clearInterval(tailTimer); tailTimer = null; }
+    document.body.classList.remove("tail");
+    mode = "locked";
+    logEl.innerHTML = "";
+    const trace = [
+      "_____________________________ test_refund_callback ____________________________",
+      "",
+      "    def test_refund_callback():",
+      ">       resp = client.post('/api/refund/callback', json=payload)",
+      "E       AssertionError: expected status 200, got 502",
+      "E       assert 502 == 200",
+      "",
+      "tests\\test_pay_channel.py:142: AssertionError",
+      "=========================== short test summary info ===========================",
+      "FAILED tests/test_pay_channel.py::test_refund_callback - AssertionError: 502",
+      "=================== 1 failed, 29 passed, 1 warning in 5.43s ===================",
+    ];
+    addLine("C:\\projects\\order-service>pytest tests/ -x --tb=short", true);
+    trace.forEach(t => addLine([{ cls: t.startsWith("E ") ? "lv-ERR" : "", text: t || " " }], true));
+    promptEl.textContent = fakePrompt();
+    promptEl.style.color = "#dcdcaa";
+    inp.value = "";
+    inp.placeholder = "";
+    inp.focus();
+  }
+
+  function enterTail() {
+    mode = "tail";
+    logEl.innerHTML = "";
+    document.body.classList.add("tail");
+    addLine("$ kubectl logs -f deployment/order-worker --tail=50", true);
+    for (let i = 0; i < 30; i++) emitOneFake();
+    tailTimer = setInterval(() => {
+      for (let i = 0; i < 2; i++) emitOneFake();
+      logEl.scrollTop = logEl.scrollHeight;
+    }, 450);
+  }
+
+  function exitTail() {
+    if (tailTimer) { clearInterval(tailTimer); tailTimer = null; }
+    document.body.classList.remove("tail");
+    mode = "normal";
+    logEl.innerHTML = "";
+    headerLines();
+    promptEl.textContent = fakePrompt();
+    inp.focus();
+  }
+
+  function unlockFromBoss(silentCmd) {
+    mode = "normal";
+    logEl.innerHTML = "";
+    addLine("C:\\projects\\order-service>pytest -q --tb=no -p no:warnings", true);
+    for (let i = 0; i < 12; i++) fakeTestLine();
+    addLine([{ cls: "lv-PASS", text: "48 passed" }, { cls: "dim", text: " in 3.81s" }], true);
+    promptEl.textContent = fakePrompt();
+    inp.value = "";
+    inp.focus();
+  }
+
+  function fakeShellRun(raw) {
+    const cmd = raw.trim();
+    if (!cmd) return;
+    if (cmd === cfg.boss_unlock_code) {
+      // 暗号解除：不回显暗号，只显示一条正常命令后切回
+      unlockFromBoss(true);
+      return;
+    }
+    addLine(fakePrompt() + " " + cmd, true);
+    const c = cmd.toLowerCase();
+    if (c === "cls" || c === "clear") {
+      logEl.innerHTML = "";
+    } else if (c === "dir" || c === "ls") {
+      addLine(" Mode                 LastWriteTime         Length Name");
+      addLine("----                 -------------         ------ ----");
+      ["d-----  2026/12/28     16:40                .pytest_cache",
+       "d-----  2026/12/27     11:12                api",
+       "d-----  2026/12/20     09:05                scripts",
+       "d-----  2026/12/28     17:22                tests",
+       "-a----  2026/12/26     14:31           3824 app.py",
+       "-a----  2026/12/26     14:30           1120 config.py",
+       "-a----  2026/12/22     10:11            486 requirements.txt"].forEach(x => addLine(x, true));
+    } else if (c.startsWith("git status")) {
+      ["On branch feature/refund-callback",
+       "Your branch is up to date with 'origin/feature/refund-callback'.",
+       "",
+       "Changes not staged for commit:",
+       "  (use \"git add <file>...\" to update what will be committed)",
+       "        modified:   api/refund.py",
+       "        modified:   tests/test_pay_channel.py",
+       "",
+       "no changes added to commit (use \"git add\" and/or \"git commit -a\")"].forEach(x => addLine(x, true));
+    } else if (c.startsWith("git log")) {
+      ["commit 9f3c1a2b8e4d (HEAD -> feature/refund-callback, origin/feature/refund-callback)",
+       "Author: dev <dev@local>",
+       "Date:   Mon Dec 29 18:42:10 2026 +0800",
+       "",
+       "    fix: guard refund idempotency key on retry",
+       "",
+       "commit 4d81ee077a2c",
+       "Author: dev <dev@local>",
+       "Date:   Mon Dec 29 15:20:44 2026 +0800",
+       "",
+       "    refactor: extract channel timeout config"].forEach(x => addLine(x, true));
+    } else if (c.startsWith("pytest")) {
+      addLine("============================= test session starts =============================", true);
+      for (let i = 0; i < 15; i++) fakeTestLine();
+      addLine([{ cls: "lv-PASS", text: "15 passed" }, { cls: "dim", text: " in 1.24s" }], true);
+    } else if (c === "python --version" || c === "python -V") {
+      addLine("Python 3.12.4", true);
+    } else if (c === "whoami") {
+      addLine("desktop-work\\developer", true);
+    } else if (c === "pip list") {
+      ["Package         Version", "-------         -------", "anyio           4.4.0", "fastapi         0.111.0",
+       "httpx           0.27.0", "pydantic        2.7.4", "pytest          8.2.2", "redis           5.0.4",
+       "SQLAlchemy      2.0.31", "uvicorn         0.30.1"].forEach(x => addLine(x, true));
+    } else if (c.startsWith("type ") || c.startsWith("cat ")) {
+      ["import os", "from fastapi import FastAPI", "", "app = FastAPI(title='order-service')", "",
+       "MAX_RETRY = int(os.getenv('MAX_RETRY', '3'))", "TIMEOUT_SEC = 15", "",
+       "@app.get('/health')", "def health():", "    return {'status': 'ok'}"].forEach(x => addLine(x, true));
+    } else {
+      addLine("'" + cmd + "' 不是内部或外部命令，也不是可运行的程序");
+      addLine("或批处理文件。", true);
+    }
+    scrollBottom(true);
+  }
+
+  async function apiPost(path, body) {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Moyu-Client": "1" },
+      body: JSON.stringify(body || {}),
+    });
+    return r.json();
+  }
+
+  async function sendToCurrent(text) {
+    const payload = { text };
+    if (activeSession >= 0) {
+      payload.session_index = activeSession;
+    } else {
+      addLine([{ cls: "lv-WARN", text: "[runner] 尚未选择会话：先用 /g 群号、/p QQ号 或 F2 选择会话（输入 /help 看帮助）" }], true);
+      return;
+    }
+    const res = await apiPost("/api/send", payload);
+    if (!res.ok) {
+      addLine([{ cls: "lv-ERR", text: "[delivery error] 消息未发出（NapCat 未连接或后端报错），检查 NapCat HTTP 服务端配置" }], true);
+    } else if (res.session_index !== undefined && activeSession < 0) {
+      activeSession = res.session_index;
+    }
+  }
+
+  async function switchToTarget(stype, id, optionalMsg) {
+    const res = await apiPost("/api/session", { type: stype, id: parseInt(id, 10) });
+    if (!res.ok) {
+      addLine([{ cls: "lv-ERR", text: "[runner] 无效的会话目标" }], true);
+      return;
+    }
+    activeSession = res.session_index;
+    sessions = sessions.filter(s => s.index !== activeSession).concat([res.session]);
+    headerLines();
+    addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
+    if (optionalMsg) await sendToCurrent(optionalMsg);
+  }
+
+  async function runNormalCommand(raw) {
+    const parts = raw.split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    const restRaw = raw.slice(cmd.length).trim();
+
+    if (cmd === "/help") { renderHelp(); return; }
+    if (cmd === "/clear" || cmd === "cls") {
+      await apiPost("/api/clear", {});
+      logEl.innerHTML = "";
+      headerLines();
+      return;
+    }
+    if (cmd === "/g" || cmd === "/p") {
+      const sub = parts[1] || "";
+      if (!/^\d+$/.test(sub)) {
+        addLine([{ cls: "lv-WARN", text: "[runner] 用法: /g 群号 [消息] 或 /p QQ号 [消息]" }], true);
+        return;
+      }
+      // 清掉输入框回显里可能留在屏幕上的号码
+      logEl.innerHTML = "";
+      await switchToTarget(cmd === "/g" ? "group" : "private", sub, restRaw.slice(sub.length).trim());
+      return;
+    }
+    if (cmd === "/u") {
+      const idx = parseInt(parts[1], 10);
+      if (!isNaN(idx) && sessions.some(s => s.index === idx)) {
+        activeSession = idx;
+        headerLines();
+        addLine([{ cls: "dim", text: "running: " + sessionFakePath(idx) }], true);
+      } else {
+        addLine([{ cls: "lv-WARN", text: "[runner] 无此会话序号，输入 /help 查看序号列表" }], true);
+      }
+      return;
+    }
+    if (cmd === "/back") {
+      const n = Math.min(Math.max(parseInt(parts[1], 10) || 15, 1), 50);
+      const r = await fetch("/api/poll?after=0").then(x => x.json());
+      const list = (r.messages || []).filter(m => activeSession < 0 || m.session_index === activeSession).slice(-n);
+      addLine([{ cls: "dim", text: "---- recent buffer (" + list.length + ") ----" }], true);
+      list.forEach(m => renderChatMessage(m, true));
+      return;
+    }
+    if (cmd === "/img" || cmd === "/last-img") {
+      const r = await fetch("/api/last_image").then(x => x.json());
+      if (!r.url) {
+        addLine([{ cls: "dim", text: "[cache] no image cached" }], true);
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(r.url);
+        addLine([{ cls: "dim", text: "[cache] image url copied to clipboard" }], true);
+      } catch (e) {
+        const ta = document.createElement("textarea");
+        ta.value = r.url; document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); addLine("[cache] image url copied to clipboard", true); }
+        catch (_) { addLine("url: " + r.url, true); }
+        document.body.removeChild(ta);
+      }
+      return;
+    }
+    if (cmd === "/demo") {
+      const on = !(cfg.demoActive);
+      const r = await apiPost("/api/demo", { action: on ? "start" : "stop" });
+      cfg.demoActive = on;
+      if (on && r.session_index !== undefined) {
+        activeSession = r.session_index;
+        const b = await fetch("/api/bootstrap").then(x => x.json());
+        sessions = b.sessions;
+        lastSeq = b.last_seq;
+      }
+      addLine([{ cls: "lv-WARN", text: on
+        ? "[runner] 本地演示消息已开启（演示会话已激活，可直接打字测试收发；再输 /demo 关闭）"
+        : "[runner] 本地演示消息已关闭" }], true);
+      return;
+    }
+
+    await sendToCurrent(raw);
+  }
+
+  inp.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      // 警戒态下 Esc 不会退出，必须输暗号（防止老板面前误触恢复聊天）
+      if (mode !== "locked") enterLocked();
+      return;
+    }
+    if (e.key === "F8") {
+      e.preventDefault();
+      if (mode === "tail") exitTail();
+      else enterTail();
+      return;
+    }
+    if (e.altKey && (e.key === "b" || e.key === "B")) {
+      e.preventDefault();
+      blind = !blind;
+      inp.classList.toggle("blind", blind);
+      blindBadge.style.display = blind ? "inline" : "none";
+      return;
+    }
+    if (e.altKey && (e.key === "c" || e.key === "C")) {
+      e.preventDefault();
+      if (mode === "locked") { logEl.innerHTML = ""; return; }
+      await apiPost("/api/clear", {});
+      logEl.innerHTML = "";
+      headerLines();
+      return;
+    }
+    if (e.altKey && (e.key === "h" || e.key === "H")) {
+      e.preventDefault();
+      const bar = document.getElementById("inputbar");
+      bar.style.display = bar.style.display === "none" ? "flex" : "none";
+      logEl.style.bottom = bar.style.display === "none" ? "0" : "34px";
+      return;
+    }
+    if (e.key === "F2") {
+      e.preventDefault();
+      if (!sessions.length || mode !== "normal") return;
+      const pos = sessions.findIndex(s => s.index === activeSession);
+      const nextPos = e.shiftKey
+        ? (pos <= 0 ? sessions.length - 1 : pos - 1)
+        : (pos < 0 || pos >= sessions.length - 1 ? 0 : pos + 1);
+      activeSession = sessions[nextPos].index;
+      headerLines();
+      addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
+      return;
+    }
+    if (e.key === "Enter" && !e.isComposing) {
+      const val = inp.value;
+      inp.value = "";
+      if (mode === "locked") {
+        fakeShellRun(val);
+      } else if (mode === "normal") {
+        if (val.trim()) await runNormalCommand(val);
+      }
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    // 焦点不在输入框时也响应老板键
+    if (e.key === "Escape" && mode !== "locked") {
+      e.preventDefault();
+      enterLocked();
+    } else if (e.key === "F8") {
+      e.preventDefault();
+      if (mode === "tail") exitTail(); else enterTail();
+    } else if (e.ctrlKey && e.altKey && (e.key === "m" || e.key === "M")) {
+      // 备用强制解除警戒快捷键
+      if (mode === "locked") { e.preventDefault(); unlockFromBoss(false); }
+    }
+    if (mode !== "locked" && document.activeElement !== inp && !e.ctrlKey && !e.altKey && e.key.length === 1) {
+      inp.focus();
+    }
+  });
+
+  document.getElementById("inputbar").addEventListener("click", () => inp.focus());
+
+  async function pollLoop() {
+    try {
+      const r = await fetch("/api/poll?after=" + lastSeq).then(x => x.json());
+      if (r.ok) {
+        lastSeq = r.last_seq;
+        sessions = r.sessions || sessions;
+        if (mode === "normal") {
+          let changed = false;
+          for (const m of r.messages) {
+            if (m.session_index === activeSession || (activeSession < 0 && m.session_index === 0)) {
+              renderChatMessage(m, false);
+              changed = true;
+            }
+          }
+          if (changed) scrollBottom(false);
+        } else {
+          for (const m of r.messages) hiddenBacklog.push(m);
+          if (hiddenBacklog.length > 60) hiddenBacklog = hiddenBacklog.slice(-60);
+        }
+      }
+    } catch (_) {
+      // 后端短暂不可用静默忽略
+    }
+    setTimeout(pollLoop, 1000);
+  }
+
+  async function init() {
+    cfg = await fetch("/api/bootstrap").then(x => x.json());
+    document.title = cfg.page_title;
+    sessions = cfg.sessions || [];
+    lastSeq = cfg.last_seq || 0;
+    promptEl.textContent = fakePrompt();
+    headerLines();
+    if (sessions.length > 0) {
+      activeSession = sessions[0].index;
+      addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
+    }
+    addLine([{ cls: "dim", text: "conftest.py loaded. 输入 /help 查看快捷键，/demo 可无 QQ 本地试玩。" }], true);
+    scheduleFakeLogs();
+    pollLoop();
+    inp.focus();
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

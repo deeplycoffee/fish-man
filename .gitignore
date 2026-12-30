@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.chrome-shot-profile/
+_check.js
+_shot.js
+*.zip
+.DS_Store
+Thumbs.db
