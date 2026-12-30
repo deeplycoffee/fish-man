@@ -395,18 +395,19 @@ class TerminalUI:
             items.append({
                 "kind": s["type"], "label": title, "sub": "已添加",
                 "index": s["index"], "unread": s.get("unread", self.unread.get(s["index"], 0)),
+                "mentions": int(s.get("mentions") or 0),
                 "pinned": bool(s.get("pinned")), "time_str": tstr,
                 "preview": preview, "last_ts": lts,
                 "id": s.get("id"), "fake": s.get("fake_path", ""),
             })
         for g in getattr(self, "picker_groups", []):
             if ("group", g["id"]) not in seen_keys:
-                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
+                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None, "unread": 0, "mentions": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
         for u in getattr(self, "picker_friends", []):
             if ("private", u["id"]) not in seen_keys:
-                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
+                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "mentions": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
 
-        # 置顶在最前；其余按最近活跃时间（最后一条消息时间）倒序排列
+        # 置顶在最前；其余按最近活跃时间（最后一条消息时间）倒序排列（被@的新消息本身会刷新活跃时间靠前）
         items.sort(key=lambda it: (0 if it.get("pinned") else 1, -(it.get("last_ts") or 0), -(it.get("unread") or 0)))
         filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower()) or (kw in str(it.get("preview", "")).lower())]
         self.picker_items = filtered[:200]
@@ -440,7 +441,8 @@ class TerminalUI:
 
             # 第 2 行：筛选条件与统计
             unread_total = sum(1 for it in self.picker_items if it.get("unread"))
-            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（置顶在前，其余按活跃排序）", max_w)
+            mention_total = sum(1 for it in self.picker_items if it.get("mentions"))
+            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}  匹配 {len(self.picker_items)} 项  未读会话 {unread_total} 个  有人@你 {mention_total} 个（置顶在前，其余按活跃排序）", max_w)
             out.append("\x1b[2;1H\x1b[90m" + stat + RESET + "\x1b[K")
 
             # 列表区：第 3 行到倒数第 2 行
@@ -460,13 +462,15 @@ class TerminalUI:
                     r = 3 + i
                     tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
                     has_unread = bool(it.get("unread"))
+                    has_mention = bool(it.get("mentions"))
                     pin_tag = "[置顶]" if it.get("pinned") else ""
                     ur = f" [未读{it['unread']}]" if has_unread else ""
+                    mt = f" [有人@你{it['mentions'] if it['mentions'] > 1 else ''}]" if has_mention else ""
                     cur = " <当前>" if it.get("index") == self.active_session else ""
                     tstr = f"  {it['time_str']}" if it.get("time_str") else ""
-                    pv = f" {it['preview']}" if has_unread and it.get("preview") else ""
-                    line = f"[{tag}] {it['label']}{pin_tag}{ur}{cur}{tstr}{pv}"
-                    row_color = "\x1b[93m" if has_unread else "\x1b[0m"
+                    pv = f" {it['preview']}" if (has_unread or has_mention) and it.get("preview") else ""
+                    line = f"[{tag}] {it['label']}{pin_tag}{mt}{ur}{cur}{tstr}{pv}"
+                    row_color = "\x1b[93m" if (has_unread or has_mention) else "\x1b[0m"
                     if real_i == self.picker_sel:
                         bar = "> " + line
                         bar = clip_w(bar, max_w)
@@ -1082,7 +1086,8 @@ class TerminalUI:
                     {"kind": "dim", "text": f"[status] build={st.get('build_id')} uptime={st.get('uptime_sec')}s scenario={st.get('scenario')}"},
                     {"kind": "plain", "text": f"  NapCat 进程/WebUI: {'正常' if st.get('webui_ok') else '未连通'} | OneBot HTTP 3000: {'正常' if st.get('onebot_http_ok') else '未连通'} | QQ 登录: {st.get('nickname') or '未登录'} ({st.get('uin_masked') or '-'})"},
                     {"kind": "plain", "text": f"  通讯录: {st.get('group_count')} 群 / {st.get('friend_count')} 好友 | 活跃会话: {st.get('sessions_count')} | 最近事件: {ago}"},
-                    {"kind": "plain", "text": f"  本地历史存档: {st.get('archive_rows')} 条 | 保护群规则: {len(prot)} 条{' (' + ', '.join(str(x) for x in prot[:5]) + ')' if prot else '（config.local.json 中配置 protected_groups）'}"},
+                    {"kind": "plain", "text": f"  本地历史存档: {st.get('archive_rows')} 条（库 {st.get('archive_db_kb', 0)} KB + WAL {st.get('archive_wal_kb', 0)} KB，上限 {st.get('archive_max_rows', 0)} 条 / {st.get('archive_max_days', 0)} 天）"},
+                    {"kind": "plain", "text": f"  保护群规则: {len(prot)} 条{' (' + ', '.join(str(x) for x in prot[:5]) + ')' if prot else '（config.local.json 中配置 protected_groups）'}"},
                 ]
                 self.write_lines(lines, force=True)
             except Exception as e:

@@ -285,5 +285,186 @@ class CoreTests(unittest.TestCase):
             server.CONFIG_PATH, server.LOCAL_CONFIG_PATH = orig1, orig2
 
 
+class RecallMentionStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_recall_keeps_original_and_marks_history(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        b.last_uin = "3171374427"
+        b.login_info = {"user_id": 3171374427}
+        b.call_onebot = lambda ep, payload, timeout=6: {"retcode": 0, "data": {"messages": []}}
+        try:
+            b.handle_onebot_event({
+                "post_type": "message", "message_type": "group", "group_id": 10001,
+                "user_id": 8888, "self_id": 3171374427, "message_id": 5001, "time": int(time.time()),
+                "sender": {"nickname": "吃瓜群众"},
+                "message": [{"type": "text", "data": {"text": "这条等下我就撤回嘿嘿"}}],
+            })
+            idx = b.ensure_session("group", 10001)
+            self.assertEqual(b.public_sessions()[0]["unread"], 1)
+            after_msg_seq = b.seq
+
+            # 群友撤回该消息
+            b.handle_onebot_event({
+                "post_type": "notice", "notice_type": "group_recall",
+                "group_id": 10001, "user_id": 8888, "operator_id": 8888,
+                "self_id": 3171374427, "message_id": 5001,
+            })
+            # 原文还在数据库且被标记 recalled
+            rows = b.hist_store.query("group", 10001, 10)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["text"], "这条等下我就撤回嘿嘿")
+            self.assertTrue(rows[0]["recalled"])
+
+            # 实时流里出现「已撤回」提示与「原话」备份，且撤回提示不再额外增加未读数
+            r = b.poll(after_msg_seq)
+            notices = [m for m in r["messages"] if m.get("is_notice")]
+            self.assertEqual(len(notices), 1)
+            all_txt = "".join(x["text"] for x in notices[0]["lines"])
+            self.assertIn("已撤回", all_txt)
+            self.assertIn("撤回嘿嘿", all_txt)
+            self.assertEqual(b.public_sessions()[0]["unread"], 1)
+
+            # 拉历史时即使远端没返回这条撤回消息，本地原话也会带着「已撤回」标签渲染出来
+            h = b.get_history(idx, 15)
+            htxt = "\n".join(x["text"] for x in h["lines"])
+            self.assertIn("这条等下我就撤回嘿嘿", htxt)
+            self.assertIn("[已撤回]", htxt)
+
+            # 搜索存档同样保留原话并标记
+            sr = b.search_archive("撤回嘿嘿")
+            self.assertIn("[已撤回]", "\n".join(x["text"] for x in sr["lines"]))
+        finally:
+            b.hist_store.close()
+
+    def test_recall_after_restart_uses_db_fallback(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        try:
+            b.hist_store.add("group", 10002, "6002", int(time.time()), "16:00:00", "老友", "重启前的秘密", False)
+            b.handle_onebot_event({
+                "post_type": "notice", "notice_type": "group_recall",
+                "group_id": 10002, "user_id": 777, "self_id": 3171374427, "message_id": 6002,
+            })
+            row = b.hist_store.query("group", 10002, 5)[0]
+            self.assertTrue(row["recalled"])
+            self.assertEqual(row["text"], "重启前的秘密")
+            self.assertEqual(b.hist_store.get_by_msg_id("6002")["text"], "重启前的秘密")
+        finally:
+            b.hist_store.close()
+
+    def test_mention_me_detection_badge_and_reset(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        b.last_uin = "3171374427"
+        b.login_info = {"user_id": 3171374427}
+        try:
+            # 别人 @我（array 格式）
+            b.handle_onebot_event({
+                "post_type": "message", "message_type": "group", "group_id": 20001,
+                "user_id": 8888, "self_id": 3171374427, "message_id": 7001, "time": int(time.time()),
+                "sender": {"nickname": "产品小刘"},
+                "message": [{"type": "at", "data": {"id": "3171374427"}}, {"type": "text", "data": {"text": " 看下这个"}}],
+            })
+            # 别人 @其他群友（不应触发）
+            b.handle_onebot_event({
+                "post_type": "message", "message_type": "group", "group_id": 20001,
+                "user_id": 8888, "self_id": 3171374427, "message_id": 7002, "time": int(time.time()),
+                "sender": {"nickname": "产品小刘"},
+                "message": [{"type": "at", "data": {"id": "12345"}}, {"type": "text", "data": {"text": " 他来看"}}],
+            })
+            # CQ 字符串 @我
+            mentioned_cq = b._is_mentioned_me({"self_id": "3171374427", "user_id": "8888", "raw_message": "[CQ:at,id=3171374427] hi"})
+            self.assertTrue(mentioned_cq)
+            t_at, _ = b.extract_text({"self_id": "3171374427", "message": [{"type": "at", "data": {"id": "3171374427"}}, {"type": "text", "data": {"text": "嗨"}}]})
+            self.assertIn("@我", t_at)
+            self.assertNotIn("@user", t_at)
+
+            idx = b.ensure_session("group", 20001)
+            sess_info = [s for s in b.public_sessions() if s["index"] == idx][0]
+            self.assertEqual(sess_info["mentions"], 1)
+            self.assertEqual(sess_info["unread"], 2)
+
+            m1 = [m for m in b.messages if m.get("msg_id") == "7001"][0]
+            m2 = [m for m in b.messages if m.get("msg_id") == "7002"][0]
+            self.assertTrue(m1["mentioned"])
+            self.assertFalse(m2["mentioned"])
+            # @提醒是一条黄色 WARN 日志放在 pre 中，聊天正文本身仍全部是纯白 plain
+            self.assertTrue(any(l["kind"] == "yellow" and "mention.alert" in l["text"] for l in m1["pre"]))
+            self.assertTrue(all(l["kind"] == "plain" for l in m1["lines"]))
+
+            # TUI 选择器显示「有人@你」徽标并黄色高亮
+            ui = tui.TerminalUI("http://127.0.0.1:1")
+            ui.sessions = b.public_sessions()
+            ui.mode = "picker"
+            ui.rebuild_picker_items(draw=False)
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                ui.draw_picker()
+            finally:
+                sys.stdout = old
+            out = buf.getvalue()
+            self.assertIn("有人@你", out)
+            self.assertIn("[有人@你]", out)
+
+            # 进入会话后 @ 计数清零
+            b.mark_session_read(idx)
+            sess_info = [s for s in b.public_sessions() if s["index"] == idx][0]
+            self.assertEqual(sess_info["mentions"], 0)
+            self.assertEqual(sess_info["unread"], 0)
+        finally:
+            b.hist_store.close()
+
+    def test_store_migration_retention_checkpoint_and_close(self):
+        import sqlite3
+        dbp = os.path.join(self.tmpdir.name, "legacy.db")
+        conn = sqlite3.connect(dbp)
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, skey TEXT NOT NULL, stype TEXT NOT NULL, sid INTEGER NOT NULL, msg_id TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, time_str TEXT NOT NULL, sender_name TEXT NOT NULL, text TEXT NOT NULL, is_self INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("INSERT INTO messages (skey, stype, sid, msg_id, ts, time_str, sender_name, text) VALUES ('group:1','group',1,'old1',?, '00:00:00','甲','旧数据')", (int(time.time()),))
+        conn.commit()
+        conn.close()
+
+        store = HistoryStore(dbp, max_rows=12, max_age_days=30)
+        # 旧表自动迁移出新列，旧行默认未撤回未@
+        rows = store.query("group", 1, 5)
+        self.assertEqual(rows[0]["text"], "旧数据")
+        self.assertFalse(rows[0]["recalled"])
+
+        # 超过条数上限与超龄清理
+        now = int(time.time())
+        for i in range(20):
+            store.add("group", 2, f"m{i}", now, "16:00:00", "乙", "x" * 4096, False)
+        store.add("group", 2, "ancient", now - 40 * 86400, "00:00:00", "乙", "上古消息", False)
+        store.maintain()
+        all_now = now - 30 * 86400
+        self.assertLessEqual(store.total_count(), 12 + 1)  # 旧行可能因条数上限被挤掉，超龄行一定不存在
+        self.assertIsNone(store.get_by_msg_id("ancient"))
+        self.assertTrue(all(r["ts"] >= all_now for r in store.query("group", 2, 100)))
+        st = store.stats()
+        self.assertIn("wal_bytes", st)
+        self.assertLessEqual(st["wal_bytes"], 65536)  # checkpoint(TRUNCATE) 后 WAL 已收缩
+
+        store.close()
+        store.close()  # 幂等不报错
+        store.add("group", 2, "after_close", now, "16:00:01", "乙", "不应写入", False)
+        self.assertEqual(store.total_count(), 0)
+
+    def test_status_info_reports_storage_stats(self):
+        b = IsolatedBridge(self.tmpdir.name, history_max_rows=1234, history_max_days=7)
+        b.napcat_webui_info = lambda: {"reachable": False}
+        b.call_onebot = lambda ep, payload, timeout=6: (_ for _ in ()).throw(RuntimeError("offline"))
+        try:
+            st = b.status_info()
+            self.assertEqual(st["archive_max_rows"], 1234)
+            self.assertEqual(st["archive_max_days"], 7)
+            self.assertIn("archive_db_kb", st)
+            self.assertIn("archive_wal_kb", st)
+        finally:
+            b.hist_store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

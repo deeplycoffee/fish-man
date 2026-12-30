@@ -9,6 +9,8 @@
   "boss_unlock_code": "moyu",
   "protected_groups": [],
   "history_db": "history.db",
+  "history_max_rows": 50000,
+  "history_max_days": 30,
   "fake_log_enabled": false,
   "context_lines": true,
   "napcat_webui_url": "http://127.0.0.1:6099/webui",

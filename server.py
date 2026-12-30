@@ -121,6 +121,8 @@ def load_config():
     cfg.setdefault("boss_unlock_code", "moyu")
     cfg.setdefault("protected_groups", [])
     cfg.setdefault("history_db", "history.db")
+    cfg.setdefault("history_max_rows", 50000)
+    cfg.setdefault("history_max_days", 30)
     cfg.setdefault("fake_log_enabled", False)
     cfg.setdefault("context_lines", True)
     cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099/webui")
@@ -160,6 +162,7 @@ class BridgeState:
         self.login_info = {}
         self.last_uin = self._load_last_uin()
         self.unread_counts = {}   # session_index -> 未读消息数
+        self.mention_counts = {}  # session_index -> 被@次数（进入会话即清零）
         self.last_msgs = {}       # session_index -> 最近一条消息摘要
         self.last_self_msg = {}   # session_index -> 最近一条自发消息 message_id（用于 /recall）
         self.pinned_keys = set()  # 置顶的 "type:id" 集合
@@ -173,7 +176,8 @@ class BridgeState:
         # 本地 SQLite 历史存档
         hdb = cfg.get("history_db", "history.db")
         hdb_path = hdb if (hdb == ":memory:" or os.path.isabs(hdb)) else os.path.join(BASE_DIR, hdb)
-        self.hist_store = HistoryStore(hdb_path)
+        self.hist_store = HistoryStore(hdb_path, max_rows=cfg.get("history_max_rows", 50000),
+                                      max_age_days=cfg.get("history_max_days", 30))
 
         saved_sessions = self._read_saved_sessions()
         for item in list(saved_sessions) + list(cfg.get("sessions") or []):
@@ -251,12 +255,13 @@ class BridgeState:
         h = int(hashlib.md5(str(user_id).encode("utf-8")).hexdigest()[:8], 16)
         return MODULE_POOL[h % len(MODULE_POOL)]
 
-    def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url="", msg_id=None, ts_epoch=None):
+    def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url="", msg_id=None, ts_epoch=None, mentioned=False):
         idx = self.ensure_session(stype, sid)
         clean_nick = str(nickname or "").strip()
         sender_name = "我" if is_self else (clean_nick[:4] if clean_nick else str(sender_id)[-4:])
         mod = sender_name
         now_ts = float(time.time()) if (ts_epoch is None or abs(time.time() - float(ts_epoch)) < 5) else float(ts_epoch)
+        mentioned = bool(mentioned) and not is_self
         item = {
             "seq": 0,
             "time": time.strftime("%H:%M:%S", time.localtime(now_ts)),
@@ -268,11 +273,19 @@ class BridgeState:
             "is_self": bool(is_self),
             "session_index": idx,
             "msg_id": "" if msg_id in (None, "") else str(msg_id),
+            "mentioned": mentioned,
+            "recalled": False,
         }
         if image_url:
             self.last_image_url = image_url
         item["lines"] = self.engine.format_chat(item)
         pre, post = self.engine.context_pair(base_ts=now_ts)
+        if mentioned:
+            # 被@时用一条黄色 WARN 风格日志提醒（聊天正文本身仍保持纯白）
+            lt = time.localtime(now_ts)
+            ms = int((now_ts - int(now_ts)) * 1000)
+            hms_ms = time.strftime("%H:%M:%S", lt) + f".{ms:03d}"
+            pre = [{"kind": "yellow", "text": f"{hms_ms}  WARN  [mention.alert] user=\"{sender_name}\" mentioned @me -> check following payload"}] + list(pre or [])
         item["pre"] = pre
         item["post"] = post
         with self.lock:
@@ -287,13 +300,63 @@ class BridgeState:
             }
             if not is_self:
                 self.unread_counts[idx] = self.unread_counts.get(idx, 0) + 1
+                if mentioned:
+                    self.mention_counts[idx] = self.mention_counts.get(idx, 0) + 1
             self._save_session_state_locked()
             last_seq = self.seq
         try:
-            self.hist_store.add(stype, sid, item["msg_id"], int(now_ts), item["time"], sender_name, text, is_self)
+            self.hist_store.add(stype, sid, item["msg_id"], int(now_ts), item["time"], sender_name, text, is_self, mentioned=mentioned)
         except Exception:
             pass
         return item, last_seq
+
+    def _push_recall_notice(self, stype, sid, mid, fallback_sender=""):
+        """群友撤回：保留原话与存档，仅标记 recalled 并向实时流推送一条「已撤回」提示。"""
+        mid_s = "" if mid in (None, "") else str(mid)
+        rows = []
+        try:
+            rows = self.hist_store.mark_recalled(mid_s) if mid_s else []
+        except Exception:
+            rows = []
+        if rows:
+            info = rows[0]
+            orig_text = info.get("text", "")
+            orig_sender = info.get("sender_name", "") or fallback_sender
+            orig_ts = float(info.get("ts") or time.time())
+        else:
+            orig_text, orig_sender, orig_ts = "", fallback_sender, time.time()
+
+        with self.lock:
+            idx = self.ensure_session(stype, sid) if (stype in ("group", "private") and sid) else -1
+            for m in reversed(self.messages):
+                if mid_s and m.get("msg_id") == mid_s:
+                    m["recalled"] = True
+                    if not orig_text:
+                        orig_text = m.get("text", "")
+                        orig_sender = orig_sender or m.get("sender_name", "")
+            # 只推提示行，不增加未读计数、不覆盖最后一条聊天预览
+            self.seq += 1
+            t_now = time.time()
+            tstr = time.strftime("%H:%M:%S", time.localtime(t_now))
+            lt = time.localtime(orig_ts)
+            orig_tstr = time.strftime("%H:%M:%S", lt)
+            lines = [{"kind": "yellow", "text": f"{tstr}  WARN  [recall] {orig_sender or '对方'} 撤回了一条消息（已撤回，原话保留不删）"}]
+            if orig_text:
+                snip = str(orig_text).replace("\n", " ")[:36]
+                lines.append({"kind": "dim", "text": f"{tstr}  INFO  [recall.origin] 原话备份（{orig_tstr}）: {snip}"})
+            item = {
+                "seq": self.seq, "time": tstr, "ts_epoch": t_now, "level": "INFO",
+                "module": "recall", "sender_name": orig_sender or "对方",
+                "text": "", "is_self": False, "session_index": idx,
+                "msg_id": "", "is_notice": True, "recall_of": mid_s,
+                "pre": [], "lines": lines, "post": [],
+            }
+            self.messages.append(item)
+            # 内存队列长度控制（沿用 max_messages）
+            max_m = int(self.cfg.get("max_messages", 400))
+            if len(self.messages) > max_m * 2:
+                del self.messages[:len(self.messages) - max_m * 2]
+            return {"ok": True, "marked": len(rows), "session_index": idx}
 
     def _session_state_path(self):
         return os.path.join(BASE_DIR, "session_state.json")
@@ -445,6 +508,7 @@ class BridgeState:
         with self.lock:
             self.messages.clear()
             self.unread_counts.clear()
+            self.mention_counts.clear()
             return self.seq
 
     def public_sessions(self):
@@ -457,6 +521,7 @@ class BridgeState:
                     "index": idx, "type": s["type"], "id": s["id"],
                     "fake_path": s["fake_path"], "title": s.get("title", ""),
                     "unread": self.unread_counts.get(idx, 0),
+                    "mentions": self.mention_counts.get(idx, 0),
                     "pinned": f"{s['type']}:{s['id']}" in self.pinned_keys,
                     "last_msg": lm,
                     "last_ts": lm["ts"] if lm else 0,
@@ -470,11 +535,41 @@ class BridgeState:
             return
         with self.lock:
             self.unread_counts[idx] = 0
+            self.mention_counts[idx] = 0
+
+    def _self_uin(self, ev=None):
+        ev = ev or {}
+        return str(self.login_info.get("user_id") or self.last_uin or ev.get("self_id") or "")
+
+    def _is_mentioned_me(self, ev):
+        """检测消息里是否有 at 段指向当前登录 QQ（排除自己发给自己的）。"""
+        self_uin = self._self_uin(ev)
+        if not self_uin:
+            return False
+        sender_id = str(ev.get("user_id") or "")
+        if sender_id and sender_id == self_uin:
+            return False
+        msg = ev.get("message")
+        if isinstance(msg, list):
+            for seg in msg:
+                if isinstance(seg, dict) and seg.get("type") == "at":
+                    d = seg.get("data")
+                    d = d if isinstance(d, dict) else {}
+                    if str(d.get("id") or "") == self_uin:
+                        return True
+        raw = str(ev.get("raw_message") or (msg if isinstance(msg, str) else ""))
+        if raw and "[CQ:at," in raw:
+            for m in re.finditer(r"\[CQ:at,([^\]]*)\]", raw):
+                mi = re.search(r"(?:^|,)id=([^,\]]+)", m.group(1))
+                if mi and mi.group(1).strip() == self_uin:
+                    return True
+        return False
 
     def extract_text(self, ev):
         msg = ev.get("message")
         parts = []
         img_url = ""
+        self_uin = self._self_uin(ev)
         if isinstance(msg, list):
             for seg in msg:
                 if not isinstance(seg, dict):
@@ -500,7 +595,15 @@ class BridgeState:
                 elif t == "face":
                     parts.append("[表情]")
                 elif t == "at":
-                    parts.append("@user")
+                    target = str(d.get("id") or "").strip()
+                    if target and self_uin and target == self_uin:
+                        parts.append("@我 ")
+                    elif target == "all":
+                        parts.append("@全体成员 ")
+                    elif target:
+                        parts.append(f"@{target} ")
+                    else:
+                        parts.append("@user ")
                 elif t == "record":
                     parts.append("[语音]")
                 elif t == "video":
@@ -524,6 +627,14 @@ class BridgeState:
                     return qq_face_emoji(mi.group(1)) if mi else "[表情]"
                 if mm == "mface":
                     return "[表情包]"
+                if mm == "at":
+                    mi = re.search(r"(?:^|,)id=([^,\]]+)", tail)
+                    target = mi.group(1).strip() if mi else ""
+                    if target and self_uin and target == self_uin:
+                        return "@我 "
+                    if target == "all":
+                        return "@全体成员 "
+                    return f"@{target} " if target else "@user "
                 return {
                     "image": "[图片]", "record": "[语音]",
                     "video": "[视频]", "file": "[文件]", "at": "@user",
@@ -542,10 +653,13 @@ class BridgeState:
             return
         self.last_event_ts = time.time()
         if ev.get("post_type") == "notice" and ev.get("notice_type") in ("group_recall", "friend_recall"):
-            try:
-                self.hist_store.delete_msg(ev.get("message_id"))
-            except Exception:
-                pass
+            mid = ev.get("message_id")
+            if ev.get("notice_type") == "group_recall" and ev.get("group_id"):
+                self._push_recall_notice("group", ev.get("group_id"), mid, fallback_sender=str(ev.get("user_id") or ""))
+            else:
+                stype = "group" if ev.get("group_id") else "private"
+                sid = ev.get("group_id") or ev.get("user_id")
+                self._push_recall_notice(stype, sid, mid)
             return
         sid_ev = ev.get("self_id")
         if sid_ev and str(sid_ev) != self.last_uin:
@@ -589,7 +703,7 @@ class BridgeState:
         sender = ev.get("sender", {}) or {}
         nickname = sender.get("card") or sender.get("nickname") or ""
         self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url,
-                          msg_id=ev.get("message_id"), ts_epoch=ev.get("time"))
+                          msg_id=ev.get("message_id"), ts_epoch=ev.get("time"), mentioned=self._is_mentioned_me(ev))
 
     # ---------- 上次账号记忆与免扫码快速登录 ----------
     def _login_state_file(self):
@@ -995,6 +1109,8 @@ class BridgeState:
             item = {"sender_name": sname, "text": r["text"], "is_self": bool(r.get("is_self")), "time": r["time"]}
             out.extend(self.engine.code_filler(1, 2))
             out.extend(self.engine.format_chat(item))
+            if r.get("recalled"):
+                out.append({"kind": "yellow", "text": f"[已撤回] {sname} 的这条消息已被撤回（原话保留如上）"})
         return {"ok": True, "count": len(rows), "lines": out}
 
     def status_info(self):
@@ -1011,6 +1127,7 @@ class BridgeState:
                 uin_m = uid[:3] + "****" + uid[-3:] if len(uid) >= 6 else uid
         except Exception:
             pass
+        st = self.hist_store.stats()
         with self.lock:
             now = time.time()
             return {
@@ -1026,7 +1143,12 @@ class BridgeState:
                 "group_count": len(self.groups),
                 "friend_count": len(self.friends),
                 "sessions_count": len(self.sessions),
-                "archive_rows": self.hist_store.total_count(),
+                "archive_rows": st["rows"],
+                "archive_db_kb": round(st["db_bytes"] / 1024.0, 1),
+                "archive_wal_kb": round(st["wal_bytes"] / 1024.0, 1),
+                "archive_total_kb": round(st["total_bytes"] / 1024.0, 1),
+                "archive_max_rows": st["max_rows"],
+                "archive_max_days": st["max_age_days"],
                 "last_event_ago_sec": round(now - self.last_event_ts, 1) if self.last_event_ts else None,
                 "scenario": self.engine.scenario,
                 "protected_groups": self.cfg.get("protected_groups") or [],
@@ -1086,10 +1208,16 @@ class BridgeState:
                         continue
                     seen_mid.add(mid)
                     seen_ct.add((ts_sec, text))
-                    merged.append({"msg_id": mid, "ts": ts_sec, "sender_name": sender_name, "text": text, "is_self": is_self})
+                    mentioned_remote = False
+                    try:
+                        mentioned_remote = self._is_mentioned_me(m) and not is_self
+                    except Exception:
+                        pass
+                    merged.append({"msg_id": mid, "ts": ts_sec, "sender_name": sender_name, "text": text, "is_self": is_self,
+                                   "mentioned": mentioned_remote, "recalled": False})
                     remote_count += 1
                     try:
-                        self.hist_store.add(stype, sid, mid, ts_sec, time.strftime("%H:%M:%S", time.localtime(ts_sec)), sender_name, text, is_self)
+                        self.hist_store.add(stype, sid, mid, ts_sec, time.strftime("%H:%M:%S", time.localtime(ts_sec)), sender_name, text, is_self, mentioned=mentioned_remote)
                     except Exception:
                         pass
                 except Exception:
@@ -1099,16 +1227,23 @@ class BridgeState:
             local_rows = self.hist_store.query(stype, sid, max(count * 3, 60))
         except Exception:
             local_rows = []
+        local_flags = {r["msg_id"]: r for r in local_rows if r.get("msg_id")}
+        for row in merged:
+            lr = local_flags.get(row.get("msg_id"))
+            if lr:
+                row["recalled"] = bool(lr.get("recalled"))
+                row["mentioned"] = bool(row.get("mentioned") or lr.get("mentioned"))
         for r in local_rows:
             mid = r.get("msg_id") or ""
             if mid and mid in seen_mid:
                 continue
             key = (int(r.get("ts", 0)), r.get("text", ""))
-            if key in seen_ct:
+            if key in seen_ct and not r.get("recalled"):
                 continue
             seen_mid.add(mid)
             seen_ct.add(key)
-            merged.append({"msg_id": mid, "ts": int(r.get("ts", 0)), "sender_name": r["sender_name"], "text": r["text"], "is_self": r["is_self"]})
+            merged.append({"msg_id": mid, "ts": int(r.get("ts", 0)), "sender_name": r["sender_name"], "text": r["text"],
+                           "is_self": r["is_self"], "recalled": bool(r.get("recalled")), "mentioned": bool(r.get("mentioned"))})
 
         merged.sort(key=lambda x: (x["ts"], x["msg_id"]))
         merged = merged[-count:]
@@ -1132,6 +1267,9 @@ class BridgeState:
                 "text": row["text"], "is_self": row["is_self"], "time": tstr, "ts_epoch": t_chat,
             }
             out_lines.extend(self.engine.format_chat(item))
+            if row.get("recalled"):
+                # 已撤回消息：原话照常白字显示，下面紧跟一条黄色「已撤回」标记
+                out_lines.append({"kind": "yellow", "text": f"{tstr}  WARN  [recall] [已撤回] {row['sender_name']} 撤回了此条（原话保留如上）"})
             if i + 1 < len(merged):
                 next_t = float(merged[i + 1]["ts"])
                 out_lines.extend(self.engine.code_filler(2, 4, base_ts=next_t, prev_ts=t_chat))
@@ -1498,8 +1636,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/shutdown":
             self._send_json({"ok": True})
             srv = _HTTP_SERVER
-            if srv is not None:
-                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+            def _clean_shutdown():
+                try:
+                    if STATE is not None:
+                        STATE.hist_store.close()
+                except Exception:
+                    pass
+                if srv is not None:
+                    srv.shutdown()
+
+            threading.Thread(target=_clean_shutdown, daemon=True).start()
             return
 
         if path == "/api/status":
@@ -1698,6 +1845,10 @@ def main():
         pass
     finally:
         server.server_close()
+        try:
+            STATE.hist_store.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
