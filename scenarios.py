@@ -206,10 +206,42 @@ class ScenarioEngine:
             out.append(L("dim", f"{ts()} [cov ] TOTAL coverage 86% ({random.randint(2100, 3400)} statements)"))
         return out
 
-    # ---------------- 聊天消息的场景化嵌入 ----------------
+    # ---------------- 聊天前后的上下文穿插 ----------------
+    def context_pair(self):
+        """返回 (pre_lines, post_lines)，只在有真实对话时穿插，平时不刷。"""
+        if not self._ctx_enabled():
+            return [], []
+        t = ts()
+        scen = self.scenario
+        pre, post = [], []
+        if scen == "sql":
+            tb = random.choice(SQL_TABLES)
+            m = random.choice(SQL_MODULES)
+            pre = [L("dim", f"{t} [SQL ] [{m}] SELECT id, module, status, update_time FROM {tb} WHERE status IN (0,1) LIMIT {random.choice([5,10,20])};")]
+            post = [L("dim", f"{t} [SQL ] [{m}] OK, 1 rows in set ({round(random.uniform(1.2, 9.5), 2)} ms)")]
+        elif scen == "download":
+            cid = random.randint(1, 12)
+            pre = [L("dim", f"{t} [DL  ] [{cid}/12] fetching chunk #{random.randint(10, 99)} ...")]
+            post = [L("dim", f"{t} [DL  ] crc32 verified chunk #{random.randint(10, 99)} ok ({random.randint(8, 42)} ms)")]
+        elif scen == "error":
+            path = random.choice(["/api/parameters/save", "/api/model/predict", "/api/order/query", "/api/auth/refresh"])
+            pre = [L("dim", f"{t} [HTTP] POST {path} from 127.0.0.1 ...")]
+            post = [L("dim", f"{t} [HTTP] response status={random.choice([200, 200, 502])} ({round(random.uniform(5, 60), 1)} ms)")]
+        elif scen == "vite":
+            cid = random.randint(100, 999)
+            pre = [L("dim", f"{t} [vite] [ws:5173] connection #{cid} incoming frame ...")]
+            post = [L("dim", f"{t} [vite] [ws:5173] connection #{cid} ack sent ({random.randint(1, 8)} ms)")]
+        else:
+            pre = [L("green", f"tests/test_parameters.py::test_case_{random.randint(1, 40)} PASSED [{random.randint(10, 80)}%]")]
+            post = [L("green", f"tests/test_order.py::test_flow_{random.randint(1, 40)} PASSED [{random.randint(10, 95)}%]")]
+        return (pre if random.random() < 0.72 else []), (post if random.random() < 0.72 else [])
+
+    def _ctx_enabled(self):
+        return getattr(self, "context_lines", True)
+
+    # ---------------- 聊天消息的场景化嵌入（保留昵称前4字，统一普通白字） ----------------
     def format_chat(self, m):
-        # 聊天内容统一使用普通前景色（plain = 终端默认白字，无彩色），背景假日志保留彩色
-        mod = m["module"]
+        nick = m.get("sender_name") or m.get("module") or "user"
         text = m["text"]
         ts_ = m.get("time") or ts()
         is_self = m.get("is_self")
@@ -218,27 +250,27 @@ class ScenarioEngine:
         if scen == "sql":
             rid = random.randint(10000, 99999)
             prefix = f"{ts_} [ROW ] " + ("[me] " if is_self else "")
-            return [L("plain", f'{prefix}{{ "id": {rid}, "src": "{mod}", "remark": {json_str(text)}, "code": 200 }}')]
+            return [L("plain", f'{prefix}{{ "id": {rid}, "src": {json_str(nick)}, "remark": {json_str(text)}, "code": 200 }}')]
 
         if scen == "download":
             pct = min(99, random.randint(35, 96))
             safe = text.replace('"', "'")
-            tag = f"{mod}: {safe}" if not is_self else f"me: {safe}"
-            return [L("plain", f"{ts_} [DL  ] worker={mod:<12} pct={pct}% | note={tag}")]
+            tag = f"{nick}: {safe}" if not is_self else f"me: {safe}"
+            return [L("plain", f"{ts_} [DL  ] worker={nick} pct={pct}% | note={tag}")]
 
         if scen == "error":
             tag = "req_out" if is_self else "upstream"
             body = text.replace('"', "'")
             lv = "INFO" if is_self else "WARN"
-            return [L("plain", f'{ts_} [{lv}] [http.middleware] request payload from={tag} src={mod} body="{body}"')]
+            return [L("plain", f'{ts_} [{lv}] [http.middleware] request payload from={tag} who={nick} body="{body}"')]
 
         if scen == "vite":
             direction = "->" if is_self else "<-"
-            return [L("plain", f'{ts_} [vite] [ws:5173] {direction} custom frame from={mod} data="{text.replace(chr(34), chr(39))}" len={len(text)*3}')]
+            return [L("plain", f'{ts_} [vite] [ws:5173] {direction} frame from={nick} data="{text.replace(chr(34), chr(39))}" len={len(text)*3}')]
 
         lv = "DEBUG" if is_self else "INFO"
         prefix = ">> " if is_self else ""
-        return [L("plain", f"{ts_} [{lv}] [{mod}] {prefix}{text}")]
+        return [L("plain", f"{ts_} [{lv}] [{nick}] {prefix}{text}")]
 
 
 def json_str(s):

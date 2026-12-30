@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -60,7 +61,9 @@ def load_config():
     cfg.setdefault("fake_cwd", "D:\\projects\\order-service")
     cfg.setdefault("page_title", "pytest - test session")
     cfg.setdefault("boss_unlock_code", "moyu")
-    cfg.setdefault("fake_log_enabled", True)
+    cfg.setdefault("fake_log_enabled", False)
+    cfg.setdefault("context_lines", True)
+    cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099")
     cfg.setdefault("fake_log_min_sec", 4)
     cfg.setdefault("fake_log_max_sec", 9)
     cfg.setdefault("show_self_sent", True)
@@ -86,7 +89,12 @@ class BridgeState:
         self.ambient = deque(maxlen=1000)
         self.aseq = 0
         self.engine = ScenarioEngine(cfg.get("scenario", "sql"))
-        self.engine.fake_cwd = cfg.get("fake_cwd", "D:////projects////order-service")
+        self.engine.fake_cwd = cfg.get("fake_cwd")
+        self.engine.context_lines = cfg.get("context_lines", True)
+        self._session_seq = 0
+        self.groups = []
+        self.friends = []
+        self.login_info = {}
         self.ambient_running = False
         self.ambient_thread = None
 
@@ -101,12 +109,31 @@ class BridgeState:
         for s in self.sessions:
             if s["type"] == stype and s["id"] == sid:
                 return s["index"]
-        idx = len(self.sessions)
+        idx = self._session_seq
+        self._session_seq += 1
         fake_path = FAKE_TEST_FILES[idx % len(FAKE_TEST_FILES)]
         self.sessions.append({
-            "index": idx, "type": stype, "id": sid, "fake_path": fake_path
+            "index": idx, "type": stype, "id": sid, "fake_path": fake_path,
+            "title": self._title_for_locked(stype, sid),
         })
         return idx
+
+    def _title_for_locked(self, stype, sid):
+        if stype == "group":
+            for g in self.groups:
+                if int(g.get("group_id", 0)) == sid:
+                    return g.get("group_name", "")
+            return f"群·{str(sid)[-4:]}"
+        if stype == "private":
+            for u in self.friends:
+                if int(u.get("user_id", 0)) == sid:
+                    return u.get("remark") or u.get("nickname") or str(sid)
+            return f"友·{str(sid)[-4:]}"
+        return "本地演示"
+
+    def refresh_titles_locked(self):
+        for s in self.sessions:
+            s["title"] = self._title_for_locked(s["type"], s["id"])
 
     def ensure_session(self, stype, sid):
         with self.lock:
@@ -114,9 +141,32 @@ class BridgeState:
 
     def get_session(self, idx):
         with self.lock:
-            if 0 <= idx < len(self.sessions):
-                return self.sessions[idx]
+            for s in self.sessions:
+                if s["index"] == int(idx):
+                    return s
         return None
+
+    def remove_session(self, idx):
+        with self.lock:
+            before = len(self.sessions)
+            self.sessions = [s for s in self.sessions if s["index"] != int(idx)]
+            removed = len(self.sessions) < before
+        if removed:
+            self.persist_sessions()
+        return removed
+
+    def persist_sessions(self):
+        try:
+            with self.lock:
+                sess = [{"type": s["type"], "id": s["id"]} for s in self.sessions if s["type"] in ("group", "private")]
+            cfg_path = CONFIG_PATH
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                raw_cfg = json.load(f)
+            raw_cfg["sessions"] = sess
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(raw_cfg, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def nick_module(self, user_id, nickname=""):
         aliases = self.cfg.get("module_aliases", {})
@@ -129,16 +179,16 @@ class BridgeState:
 
     def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url=""):
         idx = self.ensure_session(stype, sid)
-        if is_self:
-            mod = "req_out"
-        else:
-            mod = self.nick_module(sender_id, nickname)
+        clean_nick = str(nickname or "").strip()
+        sender_name = "我" if is_self else (clean_nick[:4] if clean_nick else str(sender_id)[-4:])
+        mod = sender_name
         now = time.localtime()
         item = {
             "seq": 0,
             "time": time.strftime("%H:%M:%S", now),
-            "level": "DEBUG" if is_self else random.choice(["INFO", "INFO", "INFO", "WARN"]),
+            "level": "INFO",
             "module": mod,
+            "sender_name": sender_name,
             "text": text,
             "is_self": bool(is_self),
             "session_index": idx,
@@ -146,6 +196,9 @@ class BridgeState:
         if image_url:
             self.last_image_url = image_url
         item["lines"] = self.engine.format_chat(item)
+        pre, post = self.engine.context_pair()
+        item["pre"] = pre
+        item["post"] = post
         with self.lock:
             self.seq += 1
             item["seq"] = self.seq
@@ -168,12 +221,12 @@ class BridgeState:
 
     def _ambient_loop(self):
         while self.ambient_running:
-            if not self.cfg.get("fake_log_enabled", True):
+            if not self.cfg.get("fake_log_enabled", False):
                 time.sleep(1.0)
                 continue
             chunk = self.engine.next_ambient_chunk()
             for ln in chunk:
-                if not self.cfg.get("fake_log_enabled", True):
+                if not self.cfg.get("fake_log_enabled", False):
                     break
                 self.push_ambient([ln])
                 time.sleep(random.uniform(0.12, 0.32))
@@ -202,7 +255,7 @@ class BridgeState:
     def public_sessions(self):
         with self.lock:
             return [
-                {"index": s["index"], "type": s["type"], "fake_path": s["fake_path"]}
+                {"index": s["index"], "type": s["type"], "id": s["id"], "fake_path": s["fake_path"], "title": s.get("title", "")}
                 for s in self.sessions
             ]
 
@@ -296,6 +349,61 @@ class BridgeState:
         nickname = sender.get("card") or sender.get("nickname") or ""
         self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url)
 
+    def sync_directory(self):
+        info_j = self.call_onebot("/get_login_info", {})
+        info = info_j.get("data") if isinstance(info_j, dict) else {}
+        if not info or not info.get("user_id"):
+            raise RuntimeError("NapCat 尚未登录 QQ（请先扫码登录）")
+        groups_j = self.call_onebot("/get_group_list", {})
+        friends_j = self.call_onebot("/get_friend_list", {})
+        groups = groups_j.get("data") or []
+        friends = friends_j.get("data") or []
+        with self.lock:
+            self.login_info = info
+            self.groups = groups
+            self.friends = friends
+            self.refresh_titles_locked()
+        return info, groups, friends
+
+    def directory_snapshot(self, q="", kind="all"):
+        q = (q or "").strip().lower()
+        with self.lock:
+            groups = list(self.groups)
+            friends = list(self.friends)
+        if not groups and not friends and self.login_info:
+            try:
+                self.sync_directory()
+                with self.lock:
+                    groups = list(self.groups)
+                    friends = list(self.friends)
+            except Exception:
+                pass
+
+        def match_g(g):
+            txt = f"{g.get('group_name', '')} {g.get('group_id', '')}".lower()
+            return (not q) or (q in txt)
+
+        def match_f(u):
+            txt = f"{u.get('nickname', '')} {u.get('remark', '')} {u.get('user_id', '')}".lower()
+            return (not q) or (q in txt)
+
+        gs = [{"id": g["group_id"], "name": g.get("group_name", ""), "count": g.get("member_count", 0)}
+              for g in groups if match_g(g)][:200] if kind in ("all", "group") else []
+        fs = [{"id": u["user_id"], "name": u.get("remark") or u.get("nickname") or str(u.get("user_id")),
+               "nick": u.get("nickname", "")}
+              for u in friends if match_f(u)][:200] if kind in ("all", "friend") else []
+        return gs, fs
+
+    def resolve_keyword_session(self, stype, keyword):
+        gs, fs = self.directory_snapshot(q=keyword, kind="group" if stype == "group" else "friend")
+        lst = gs if stype == "group" else fs
+        if not lst:
+            raise RuntimeError(f"未找到匹配「{keyword}」的{ '群' if stype == 'group' else '好友' }（可先 /login 同步通讯录）")
+        exact = [x for x in lst if str(x["name"]).lower() == keyword.lower()]
+        best = exact[0] if exact else sorted(lst, key=lambda x: len(str(x["name"])))[0]
+        idx = self.ensure_session(stype, best["id"])
+        return idx, best["name"], len(lst)
+
     def call_onebot(self, endpoint, payload):
         base = self.cfg["onebot_http_url"].rstrip("/")
         url = base + endpoint
@@ -349,11 +457,11 @@ class BridgeState:
 
     def _demo_loop(self):
         demos = [
-            ("10101", "auth_service", "这需求谁提的，周五下班前又要改"),
-            ("10202", "cache_redis", "笑死，产品自己都没想清楚逻辑"),
-            ("10303", "pay_channel", "先别发版，我这边回滚一下配置"),
-            ("10101", "auth_service", "刚看了下日志，回调超时率有点高"),
-            ("10404", "task_worker", "晚上要不要吃个饭再弄，反正也跑不完"),
+            ("10101", "老王-后端组", "这需求谁提的，周五下班前又要改"),
+            ("10202", "产品经理小李", "笑死，产品自己都没想清楚逻辑"),
+            ("10303", "阿强", "先别发版，我这边回滚一下配置"),
+            ("10101", "老王-后端组", "刚看了下日志，回调超时率有点高"),
+            ("10404", "测试张工", "晚上要不要吃个饭再弄，反正也跑不完"),
         ]
         i = 0
         while True:
@@ -457,6 +565,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(r)
             return
 
+        if path == "/api/directory":
+            q = qs.get("q", [""])[0]
+            kind = qs.get("kind", ["all"])[0]
+            gs, fs = STATE.directory_snapshot(q, kind)
+            self._send_json({
+                "ok": True,
+                "logged_in": bool(STATE.login_info),
+                "groups": gs,
+                "friends": fs,
+                "sessions": STATE.public_sessions(),
+            })
+            return
+
         if path == "/api/last_image":
             self._send_json({"ok": True, "url": STATE.last_image_url})
             return
@@ -494,11 +615,60 @@ class Handler(BaseHTTPRequestHandler):
                 return
             idx = STATE.ensure_session(stype, sid)
             s = STATE.get_session(idx)
+            with STATE.lock:
+                pub = [x for x in STATE.public_sessions() if x["index"] == idx][0]
             self._send_json({
                 "ok": True,
                 "session_index": idx,
-                "session": {"index": idx, "type": s["type"], "fake_path": s["fake_path"]},
+                "session": pub,
             })
+            return
+
+        if path == "/api/session/remove":
+            removed = STATE.remove_session(int(body.get("session_index", -1)))
+            self._send_json({"ok": True, "removed": removed, "sessions": STATE.public_sessions()})
+            return
+
+        if path == "/api/session/keyword":
+            stype = body.get("type", "group")
+            kw = str(body.get("keyword", "")).strip()
+            try:
+                idx, title, mcount = STATE.resolve_keyword_session(stype, kw)
+                self._send_json({"ok": True, "session_index": idx, "title": title, "match_count": mcount, "sessions": STATE.public_sessions()})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, 404)
+            return
+
+        if path == "/api/login":
+            action = body.get("action", "login")
+            if action == "open_webui":
+                url = STATE.cfg.get("napcat_webui_url", "http://127.0.0.1:6099")
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+                self._send_json({"ok": True, "webui_url": url})
+                return
+            try:
+                info, groups, friends = STATE.sync_directory()
+                uin = str(info.get("user_id", ""))
+                masked = uin[:3] + "****" + uin[-3:] if len(uin) >= 7 else uin
+                self._send_json({
+                    "ok": True, "logged_in": True,
+                    "uin_masked": masked,
+                    "nickname": info.get("nickname", ""),
+                    "group_count": len(groups), "friend_count": len(friends),
+                    "sessions": STATE.public_sessions(),
+                })
+            except Exception as e:
+                self._send_json({"ok": False, "logged_in": False, "error": str(e)})
+            return
+
+        if path == "/api/auto":
+            STATE.cfg["fake_log_enabled"] = bool(body.get("enabled", False))
+            if STATE.cfg["fake_log_enabled"]:
+                STATE.start_ambient_worker()
+            self._send_json({"ok": True, "fake_log_enabled": STATE.cfg["fake_log_enabled"]})
             return
 
         if path == "/api/send":
@@ -554,6 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clear":
             seq = STATE.clear()
             self._send_json({"ok": True, "last_seq": seq})
+            return
 
         if path == "/api/scenario":
             if body.get("fake_cwd"):
@@ -610,7 +781,8 @@ def main():
             print(f"{u.get('user_id')}\t{u.get('nickname')}\t{u.get('remark') or ''}")
         return
 
-    STATE.start_ambient_worker()
+    if cfg.get("fake_log_enabled", False):
+        STATE.start_ambient_worker()
     server = QuietThreadingHTTPServer(
         (cfg["listen_host"], int(cfg["listen_port"])), Handler
     )

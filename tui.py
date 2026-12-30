@@ -43,15 +43,15 @@ ANSI = {
 RESET = "\x1b[0m"
 
 FAKE_HELP = [
-    "[help] 直接打字 + 回车 = 发消息；输入指令：",
-    "  Esc        老板警戒态（假终端，敲命令只回假结果；输暗号 moyu 或按 Ctrl+\\ 解除）",
-    "  Ctrl+\\     备用键：警戒态强制解除；平时清屏阅后即焚",
-    "  F2/F3      切换会话（F2 下一个，F3 上一个）或 /next /prev /u 序号",
-    "  F7         盲打模式（输入内容在屏幕上显示为 hex 数据块）或 /blind",
-    "  F8         只读高速日志流（隐藏输入行）或 /tail",
-    "  F9         切换场景或 /scene [sql|download|error|vite|pytest]",
-    "  F4         清屏并清后端缓存（阅后即焚）或 /clear",
-    "  /g 群号 [消息]  /p QQ号 [消息]  /back [条数]  /demo  /img 复制最近图片链接",
+    "[help] 直接打字 + 回车 = 发消息；本地指令：",
+    "  Tab 或 /ls   打开会话管理器（↑↓ 移动、打字搜群名/好友名、回车进入、Esc/Tab 关闭、Ctrl+R 登录同步）",
+    "  /login       检查登录并同步群列表与好友列表；/webui 打开 NapCat 扫码登录页",
+    "  /g 关键词 消息  用群名关键词切群发消息（如 /g 摸鱼 今晚走吗），也支持群号；/p 关键词 消息 私聊",
+    "  Esc          老板警戒态（假终端，敲命令只回假结果；暗号 moyu 或 Ctrl+\\ 解除）",
+    "  Ctrl+\\      备用键：警戒态强制解除；平时清屏阅后即焚",
+    "  F2 / F3      下一个 / 上一个已添加会话（也可 /next /prev）；F4 清屏清缓存",
+    "  F7 或 /blind 盲打（输入显示为 hex 数据块）；/tail 只读流；F9 或 /scene 切场景",
+    "  /back [条数] 回看当前会话最近消息；/demo 本地试玩；/auto 开关空闲背景流（默认关，平时不自动刷屏）",
 ]
 
 
@@ -128,6 +128,10 @@ class TerminalUI:
         self.last_amb = 0
         self.amb_history = []
         self.hidden_count = 0
+        self.unread = {}
+        self.picker_filter = ""
+        self.picker_sel = 0
+        self.picker_items = []
         self.cwd = os.getcwd().replace("/", "\\")
         self.unlock_code = "moyu"
         self.page_title = "pytest - test session"
@@ -242,6 +246,147 @@ class TerminalUI:
         return "tests/test_smoke.py"
 
     # ---------- 模式切换 ----------
+    # ---------- 全屏会话管理器 ----------
+    def open_picker(self):
+        try:
+            d = self.http_get("/api/directory", timeout=6)
+            groups = d.get("groups", [])
+            friends = d.get("friends", [])
+        except Exception:
+            groups, friends = [], []
+        self.picker_groups = groups
+        self.picker_friends = friends
+        self.mode = "picker"
+        self.picker_filter = ""
+        self.picker_sel = 0
+        self.rebuild_picker_items()
+
+    def rebuild_picker_items(self):
+        kw = self.picker_filter.lower()
+        items = []
+        seen_keys = set()
+        for s in self.sessions:
+            title = s.get("title") or self.fake_path_for(s["index"])
+            key = (s["type"], s.get("id"))
+            seen_keys.add(key)
+            items.append({
+                "kind": s["type"], "label": title, "sub": "已添加",
+                "index": s["index"], "unread": self.unread.get(s["index"], 0),
+                "id": s.get("id"), "fake": s["fake_path"],
+            })
+        for g in getattr(self, "picker_groups", []):
+            if ("group", g["id"]) not in seen_keys:
+                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count',0)}人", "id": g["id"], "index": None})
+        for u in getattr(self, "picker_friends", []):
+            if ("private", u["id"]) not in seen_keys:
+                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None})
+        filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower())]
+        self.picker_items = filtered[:100]
+        self.picker_sel = max(0, min(self.picker_sel, max(0, len(self.picker_items) - 1)))
+        self.draw_picker()
+
+    def draw_picker(self):
+        with self.lock:
+            cols, rows = self.size()
+            sys.stdout.write(f"\x1b[r\x1b[2J\x1b[H")
+            head = f"[会话管理] 输入筛选 | ↑↓ 移动 | 回车进入 | Ctrl+R 登录同步 | Esc/Tab 关闭    筛选: {self.picker_filter}"
+            sys.stdout.write("\x1b[97m" + head[:cols-1] + RESET + "\r\n")
+            sys.stdout.write("\x1b[90m" + "-" * min(cols - 1, 100) + RESET + "\r\n")
+            max_rows = max(3, rows - 4)
+            start = max(0, min(self.picker_sel - max_rows // 2, len(self.picker_items) - max_rows))
+            start = max(0, start)
+            window = self.picker_items[start:start + max_rows]
+            if not window:
+                sys.stdout.write("\x1b[90m（暂无匹配项；按 Ctrl+R 从 NapCat 同步群和好友，或输入数字群号后按 Enter 直接添加）\x1b[J" + RESET)
+            for i, it in enumerate(window):
+                real_i = start + i
+                tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
+                ur = f" [未读 {it['unread']}]" if it.get("unread") else ""
+                cur = " <当前>" if it.get("index") == self.active_session else ""
+                line = f"[{tag}] {it['label']}  ({it['sub']}){ur}{cur}"
+                line = clip_w(line, max(10, cols - 6))
+                prefix = "> " if real_i == self.picker_sel else "  "
+                if real_i == self.picker_sel:
+                    sys.stdout.write("\x1b[7m" + prefix + line + "\x1b[0m" + "\r\n")
+                else:
+                    sys.stdout.write(prefix + line + "\r\n")
+            sys.stdout.flush()
+
+    def handle_picker_key(self, ch):
+        # 必须在锁内调用
+        if ch in ("\x00", "\xe0"):
+            sc = msvcrt.getwch()
+            if sc == "72":
+                self.picker_sel = max(0, self.picker_sel - 1)
+            elif sc == "80":
+                self.picker_sel = min(max(0, len(self.picker_items) - 1), self.picker_sel + 1)
+            self.draw_picker()
+            return
+        if ch == "\x1b" or ch == "\t":
+            self.close_picker()
+            return
+        if ch == "\x03":
+            self.stop_event.set()
+            return
+        if ch == "\x12":  # Ctrl+R 登录并同步
+            try:
+                r = self.http_post("/api/login", {"action": "login"}, timeout=15)
+                if r.get("ok"):
+                    d = self.http_get("/api/directory", timeout=8)
+                    self.picker_groups = d.get("groups", [])
+                    self.picker_friends = d.get("friends", [])
+                    self.sessions = d.get("sessions", self.sessions)
+            except Exception:
+                pass
+            self.rebuild_picker_items()
+            return
+        if ch in ("\x08", "\x7f"):
+            self.picker_filter = self.picker_filter[:-1]
+            self.rebuild_picker_items()
+            return
+        if ch in ("\r", "\n"):
+            self.picker_choose()
+            return
+        if ord(ch) >= 32:
+            self.picker_filter += ch
+            self.picker_sel = 0
+            self.rebuild_picker_items()
+
+    def picker_choose(self):
+        # 无匹配但筛选内容是纯数字 -> 当作群号直接添加
+        if not self.picker_items and self.picker_filter.isdigit():
+            self.select_target("group", int(self.picker_filter))
+            self.close_picker()
+            return
+        if not self.picker_items:
+            return
+        it = self.picker_items[self.picker_sel]
+        if it.get("index") is not None:
+            self.active_session = it["index"]
+            self.unread[self.active_session] = 0
+            self.close_picker()
+            return
+        self.select_target(it["kind"], int(it["id"]))
+        self.close_picker()
+
+    def close_picker(self):
+        self.mode = "normal"
+        self.cols, self.rows = self.size()
+        sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
+        self.wipe_screen(self.fake_boot_lines())
+        self.draw_bottom(force=True)
+
+    def select_target(self, stype, sid):
+        try:
+            r = self.http_post("/api/session", {"type": stype, "id": sid})
+            self.active_session = r["session_index"]
+            self.unread[self.active_session] = 0
+            b = self.http_get("/api/bootstrap")
+            self.sessions = b.get("sessions", self.sessions)
+            self.last_seq = b.get("last_seq", self.last_seq)
+        except Exception:
+            pass
+
     def enter_locked(self):
         self.mode = "locked"
         self.inp.clear()
@@ -270,6 +415,10 @@ class TerminalUI:
         self.mode = "normal"
         self.inp.clear()
         self.hidden_count = 0
+        self.unread = {}
+        self.picker_filter = ""
+        self.picker_sel = 0
+        self.picker_items = []
         self.wipe_screen(self.fake_boot_lines())
 
     def enter_tail(self):
@@ -349,6 +498,47 @@ class TerminalUI:
         if cmd in ("/help", "/h"):
             self.write_lines([{"kind": "yellow", "text": x} for x in FAKE_HELP], force=True)
             return
+        if cmd in ("/ls", "/list"):
+            self.open_picker()
+            return
+        if cmd == "/rm":
+            if self.active_session >= 0:
+                try:
+                    self.http_post("/api/session/remove", {"session_index": self.active_session})
+                    b = self.http_get("/api/bootstrap")
+                    self.sessions = b.get("sessions", [])
+                    self.active_session = self.sessions[0]["index"] if self.sessions else -1
+                    self.wipe_screen(self.fake_boot_lines())
+                except Exception:
+                    pass
+            return
+        if cmd == "/login":
+            try:
+                r = self.http_post("/api/login", {"action": "login"}, timeout=15)
+                if r.get("ok"):
+                    self.sessions = r.get("sessions", self.sessions)
+                    self.write_lines([{"kind": "green", "text": f"[login] 已登录 {r.get('nickname','')} ({r.get('uin_masked','')})，已同步 {r.get('group_count')} 个群、{r.get('friend_count')} 个好友。按 Tab 打开会话管理器。"}])
+                else:
+                    self.write_lines([{"kind": "yellow", "text": f"[login] 未登录或 NapCat 未连接：{r.get('error','')}。输入 /webui 打开扫码登录页。"}])
+            except Exception as e:
+                self.write_lines([{"kind": "red", "text": f"[login] 请求失败：{e}"}])
+            return
+        if cmd == "/webui":
+            try:
+                r = self.http_post("/api/login", {"action": "open_webui"})
+                self.write_lines([{"kind": "dim", "text": f"[login] 已在默认浏览器打开 NapCat 登录页：{r.get('webui_url')}（扫码后回来输入 /login 同步）"}])
+            except Exception:
+                pass
+            return
+        if cmd == "/auto":
+            cur = getattr(self, "auto_bg", False)
+            try:
+                self.http_post("/api/auto", {"enabled": not cur})
+                self.auto_bg = not cur
+                self.write_lines([{"kind": "dim", "text": f"[runner] 空闲自动滚动流：{'开启' if self.auto_bg else '关闭'}"}])
+            except Exception:
+                pass
+            return
         if cmd in ("/clear", "/cls"):
             self.clear_shred()
             return
@@ -378,6 +568,23 @@ class TerminalUI:
             except Exception:
                 pass
             return
+        if cmd in ("/g", "/p") and len(parts) >= 2 and not parts[1].isdigit():
+            stype = "group" if cmd == "/g" else "private"
+            kw = parts[1]
+            msg = s.split(kw, 1)[1].strip()
+            try:
+                r = self.http_post("/api/session/keyword", {"type": stype, "keyword": kw})
+                self.active_session = r["session_index"]
+                self.unread[self.active_session] = 0
+                b = self.http_get("/api/bootstrap")
+                self.sessions = b.get("sessions", self.sessions)
+                self.last_seq = b.get("last_seq", self.last_seq)
+                self.wipe_screen(self.fake_boot_lines())
+                if msg:
+                    self.send_text(msg)
+            except Exception:
+                self.write_lines([{"kind": "yellow", "text": f"[runner] 没找到匹配「{kw}」的会话，先 /login 同步通讯录或用 Tab 搜索"}])
+            return
         if cmd in ("/g", "/p") and len(parts) >= 2 and parts[1].isdigit():
             stype = "group" if cmd == "/g" else "private"
             sid = int(parts[1])
@@ -385,7 +592,9 @@ class TerminalUI:
             try:
                 r = self.http_post("/api/session", {"type": stype, "id": sid})
                 self.active_session = r["session_index"]
-                self.sessions = [x for x in self.sessions if x["index"] != self.active_session] + [r["session"]]
+                b = self.http_get("/api/bootstrap")
+                self.sessions = b.get("sessions", self.sessions)
+                self.last_seq = b.get("last_seq", self.last_seq)
                 self.wipe_screen(self.fake_boot_lines())
                 if msg:
                     self.send_text(msg)
@@ -399,7 +608,9 @@ class TerminalUI:
                 ms = [m for m in r["messages"] if self.active_session < 0 or m["session_index"] == self.active_session][-n:]
                 lines = []
                 for m in ms:
+                    lines.extend(m.get("pre", []))
                     lines.extend(m.get("lines", []))
+                    lines.extend(m.get("post", []))
                 self.write_lines(lines, force=True)
             except Exception:
                 pass
@@ -448,6 +659,7 @@ class TerminalUI:
     def set_session(self, idx):
         if any(s["index"] == idx for s in self.sessions):
             self.active_session = idx
+            self.unread[idx] = 0
             self.wipe_screen(self.fake_boot_lines())
 
     def switch_rel(self, delta):
@@ -459,6 +671,7 @@ class TerminalUI:
         except ValueError:
             p = 0
         self.active_session = idxs[(p + delta) % len(idxs)]
+        self.unread[self.active_session] = 0
         self.wipe_screen(self.fake_boot_lines())
 
     # ---------- 后台轮询 ----------
@@ -480,10 +693,16 @@ class TerminalUI:
                         elif self.mode == "normal":
                             out = list(r.get("ambient", []))
                             for m in r.get("messages", []):
-                                if m["session_index"] == self.active_session or (self.active_session < 0 and m["session_index"] == 0):
+                                is_cur = (m["session_index"] == self.active_session) or (self.active_session < 0 and m["session_index"] == 0)
+                                if is_cur:
                                     if m.get("is_self") and not self.show_self_sent:
                                         continue
+                                    out.extend(m.get("pre", []))
                                     out.extend(m.get("lines", []))
+                                    out.extend(m.get("post", []))
+                                elif not m.get("is_self"):
+                                    si = m["session_index"]
+                                    self.unread[si] = self.unread.get(si, 0) + 1
                             if out:
                                 self.write_lines(out)
                         else:
@@ -522,6 +741,12 @@ class TerminalUI:
         action = None
         arg = None
         with self.lock:
+            if self.mode == "picker":
+                self.handle_picker_key(ch)
+                return
+            if ch == "\t":
+                self.open_picker()
+                return
             if ch in ("\x00", "\xe0"):
                 sc = msvcrt.getwch()
                 if self.mode == "tail" and sc != "66":

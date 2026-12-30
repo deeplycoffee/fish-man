@@ -46,6 +46,29 @@
   #inp.blind { filter: blur(5px); }
   body.tail #inputbar { display: none; }
   body.tail #log { bottom: 0; }
+
+  #drawer {
+    display: none; position: absolute; top: 0; right: 0; bottom: 34px; width: 360px; z-index: 10;
+    background: #141414; border-left: 1px solid #333; color: #cccccc; flex-direction: column;
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace; font-size: 12.5px;
+  }
+  #drawer.open { display: flex; }
+  .dhead { padding: 10px 12px; border-bottom: 1px solid #2a2a2a; display: flex; align-items: center; justify-content: space-between; }
+  .dbtns { padding: 8px 12px; display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid #242424; }
+  .dbtns button { background: #1f1f1f; color: #cccccc; border: 1px solid #444; border-radius: 4px; padding: 3px 9px; cursor: pointer; font-size: 12px; }
+  .dbtns button:hover { background: #2a2a2a; }
+  .dtabs { display: flex; padding: 6px 12px 0 12px; gap: 6px; }
+  .dtabs button { background: transparent; color: #999; border: none; border-bottom: 2px solid transparent; padding: 4px 8px; cursor: pointer; font-size: 12px; }
+  .dtabs button.active { color: #fff; border-bottom-color: #6ca0dc; }
+  #dsearch { margin: 8px 12px; background: #0c0c0c; border: 1px solid #3a3a3a; color: #eee; padding: 5px 8px; border-radius: 4px; outline: none; }
+  #dlist { flex: 1; overflow-y: auto; padding: 0 8px 12px 8px; }
+  .ditem { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 4px; cursor: pointer; }
+  .ditem:hover { background: #252525; }
+  .ditem.cur { background: #1e2a38; }
+  .dmeta { color: #888; font-size: 11px; margin-left: 6px; }
+  .unb { color: #dcdcaa; font-size: 11px; margin-left: 6px; }
+  .rmBtn { background: transparent; border: 1px solid #444; color: #999; border-radius: 3px; font-size: 11px; cursor: pointer; margin-left: 8px; padding: 0 5px; }
+
   .blind-badge {
     color: #dcdcaa; font-size: 11px; margin-left: 8px; user-select: none; display: none;
   }
@@ -57,6 +80,24 @@
   <span id="prompt">PS D:\projects\order-service&gt;</span>
   <input id="inp" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
   <span id="blindBadge" class="blind-badge">[debug]</span>
+</div>
+
+<div id="drawer">
+  <div class="dhead">
+    <span id="dtitle">会话与登录管理</span>
+    <button id="dclose" style="background:none;border:1px solid #444;color:#ccc;padding:1px 7px;border-radius:3px;cursor:pointer">关闭</button>
+  </div>
+  <div class="dbtns">
+    <button id="dlogin">登录 / 同步通讯录</button>
+    <button id="dwebui">打开扫码登录页</button>
+  </div>
+  <div class="dtabs">
+    <button data-t="session" class="active">当前窗口</button>
+    <button data-t="group">群聊</button>
+    <button data-t="friend">私聊</button>
+  </div>
+  <input id="dsearch" type="text" placeholder="搜索群名或好友昵称（点击即可切换/发送）" autocomplete="off">
+  <div id="dlist"></div>
 </div>
 
 <script>
@@ -84,6 +125,11 @@
   let lastAmb = 0;
   let currentScenario = "sql";
   let ambHistory = [];
+  let drawerOpen = false;
+  let unreadMap = {};
+  let dirCache = { groups: [], friends: [] };
+  let dtab = "session";
+  const drawerEl = document.getElementById("drawer");
 
   function nowStr() {
     const d = new Date();
@@ -127,6 +173,7 @@
 
   function renderMessageLines(m, forceScroll) {
     if (m.is_self && !cfg.show_self_sent) return;
+    if (m.pre && m.pre.length) renderKindLines(m.pre, forceScroll);
     if (m.lines && m.lines.length) {
       for (const ln of m.lines) {
         if (ln.kind === "plain") addLine(ln.text, forceScroll);
@@ -135,6 +182,7 @@
     } else {
       renderChatMessage(m, forceScroll);
     }
+    if (m.post && m.post.length) renderKindLines(m.post, forceScroll);
   }
 
   function headerLines() {
@@ -163,6 +211,7 @@
 
   function renderMessageLines(m, forceScroll) {
     if (m.is_self && !cfg.show_self_sent) return;
+    if (m.pre && m.pre.length) renderKindLines(m.pre, forceScroll);
     if (m.lines && m.lines.length) {
       for (const ln of m.lines) {
         if (ln.kind === "plain") addLine(ln.text, forceScroll);
@@ -171,6 +220,7 @@
     } else {
       renderChatMessage(m, forceScroll);
     }
+    if (m.post && m.post.length) renderKindLines(m.post, forceScroll);
   }
 
   function headerLines() {
@@ -214,6 +264,8 @@
       "  /g <群号> [消息]       : 切换到指定群并可选直接发送消息（群号只用于本地后端，不会留在屏幕）",
       "  /p <QQ号> [消息]       : 切换到指定好友私聊并可选直接发送消息",
       "  /u <序号>              : 切换到第 N 个会话（序号对应 /help 末尾列出的假测试文件）",
+      "  F9 / /win              : 打开/关闭会话与登录管理面板（查看群列表、私聊好友、未读数）",
+      "  /login  /webui         : 同步登录与通讯录 / 打开 NapCat 扫码登录页；/auto 开关空闲背景流",
       "  /back [条数]           : 回看当前会话最近 N 条消息（默认 15，用于清屏后找回上下文）",
       "  /img                   : 把最近收到的图片链接复制到剪贴板（界面永远不内嵌显示图片）",
       "  /scene [名字]           : 切换场景（sql / download / error / vite / pytest），不带参数自动切下一个",
@@ -410,6 +462,29 @@
     const restRaw = raw.slice(cmd.length).trim();
 
     if (cmd === "/help") { renderHelp(); return; }
+    if (cmd === "/win" || cmd === "/ls") {
+      toggleDrawer();
+      return;
+    }
+    if (cmd === "/login") {
+      const r = await apiPost("/api/login", { action: "login" });
+      addLine([{ cls: r.ok ? "lv-PASS" : "lv-WARN", text: r.ok
+        ? `[login] 已登录 ${r.nickname} (${r.uin_masked})，同步 ${r.group_count} 群 / ${r.friend_count} 好友`
+        : `[login] 未登录：${r.error}（输入 /webui 打开扫码页）` }], true);
+      if (r.sessions) sessions = r.sessions;
+      return;
+    }
+    if (cmd === "/webui") {
+      const r = await apiPost("/api/login", { action: "open_webui" });
+      addLine([{ cls: "dim", text: `[login] 已打开 NapCat 登录页：${r.webui_url}（扫码后回来 /login 同步）` }], true);
+      return;
+    }
+    if (cmd === "/auto") {
+      cfg.fake_log_enabled = !cfg.fake_log_enabled;
+      await apiPost("/api/auto", { enabled: cfg.fake_log_enabled });
+      addLine([{ cls: "dim", text: `[runner] 空闲自动滚动流：${cfg.fake_log_enabled ? "开启" : "关闭"}` }], true);
+      return;
+    }
     if (cmd === "/scene") {
       const arg = (parts[1] || "").toLowerCase();
       const r = await apiPost("/api/scenario", arg ? { name: arg } : { action: "next" });
@@ -427,7 +502,17 @@
     if (cmd === "/g" || cmd === "/p") {
       const sub = parts[1] || "";
       if (!/^\d+$/.test(sub)) {
-        addLine([{ cls: "lv-WARN", text: "[runner] 用法: /g 群号 [消息] 或 /p QQ号 [消息]" }], true);
+        const msg = restRaw.slice(sub.length).trim();
+        const kr = await apiPost("/api/session/keyword", { type: cmd === "/g" ? "group" : "private", keyword: sub });
+        if (!kr.ok) {
+          addLine([{ cls: "lv-WARN", text: `[runner] 未找到匹配「${sub}」的会话，先 /login 同步通讯录` }], true);
+          return;
+        }
+        activeSession = kr.session_index;
+        unreadMap[activeSession] = 0;
+        if (kr.sessions) sessions = kr.sessions;
+        addLine([{ cls: "dim", text: "---- running: " + sessionFakePath(activeSession) + " ----" }], true);
+        if (msg) await sendToCurrent(msg);
         return;
       }
       // 清掉输入框回显里可能留在屏幕上的号码
@@ -491,12 +576,144 @@
     await sendToCurrent(raw);
   }
 
+
+  function toggleDrawer(open) {
+    drawerOpen = typeof open === "boolean" ? open : !drawerOpen;
+    drawerEl.classList.toggle("open", drawerOpen);
+    if (drawerOpen) {
+      refreshDirectory();
+      renderDrawerList();
+      document.getElementById("dsearch").focus();
+    } else {
+      inp.focus();
+    }
+  }
+
+  async function refreshDirectory() {
+    try {
+      const d = await fetch("/api/directory?kind=all").then(x => x.json());
+      if (d.ok) {
+        dirCache.groups = d.groups || [];
+        dirCache.friends = d.friends || [];
+        sessions = d.sessions || sessions;
+        document.getElementById("dtitle").textContent = d.logged_in ? "会话与登录管理（已登录）" : "会话与登录管理（未同步/未登录）";
+      }
+    } catch (_) {}
+  }
+
+  function renderDrawerList() {
+    const kw = (document.getElementById("dsearch").value || "").trim().toLowerCase();
+    const listEl = document.getElementById("dlist");
+    listEl.innerHTML = "";
+
+    const addPickable = (tag, title, sub, unread, isCur, onPick, onRemove) => {
+      const row = document.createElement("div");
+      row.className = "ditem" + (isCur ? " cur" : "");
+      const left = document.createElement("div");
+      left.textContent = `[${tag}] ${title}`;
+      if (sub) {
+        const m = document.createElement("span"); m.className = "dmeta"; m.textContent = " " + sub;
+        left.appendChild(m);
+      }
+      if (unread) {
+        const u = document.createElement("span"); u.className = "unb"; u.textContent = ` [未读 ${unread}]`;
+        left.appendChild(u);
+      }
+      row.appendChild(left);
+      if (onRemove) {
+        const right = document.createElement("div");
+        const b = document.createElement("button"); b.className = "rmBtn"; b.textContent = "移除";
+        b.addEventListener("click", async (e) => { e.stopPropagation(); await onRemove(); });
+        right.appendChild(b);
+        row.appendChild(right);
+      }
+      row.addEventListener("click", onPick);
+      listEl.appendChild(row);
+    };
+
+    const pickSession = async (stype, sid, existingIdx) => {
+      if (existingIdx !== undefined && existingIdx !== null) {
+        activeSession = existingIdx;
+        unreadMap[activeSession] = 0;
+        addLine([{ cls: "dim", text: "---- running: " + sessionFakePath(activeSession) + " ----" }], true);
+      } else {
+        const r = await apiPost("/api/session", { type: stype, id: sid });
+        if (r.ok) {
+          activeSession = r.session_index;
+          unreadMap[activeSession] = 0;
+          sessions = (await fetch("/api/bootstrap").then(x => x.json())).sessions;
+        }
+      }
+      toggleDrawer(false);
+    };
+
+    if (dtab === "session") {
+      const list = sessions.filter(s => !kw || String(s.title || s.fake_path).toLowerCase().includes(kw));
+      list.forEach(s => addPickable(
+        s.type === "group" ? "群" : (s.type === "private" ? "私" : "演"),
+        s.title || s.fake_path, "#" + s.index,
+        unreadMap[s.index] || 0, s.index === activeSession,
+        () => pickSession(s.type, null, s.index),
+        s.type !== "demo" ? async () => {
+          await apiPost("/api/session/remove", { session_index: s.index });
+          sessions = sessions.filter(x => x.index !== s.index);
+          if (activeSession === s.index) activeSession = sessions.length ? sessions[0].index : -1;
+          renderDrawerList();
+        } : null
+      ));
+      if (!list.length) addLineEmpty("暂无当前窗口，去「群聊」或「私聊」页添加");
+    } else if (dtab === "group") {
+      dirCache.groups.filter(g => !kw || String(g.name).toLowerCase().includes(kw)).slice(0, 200)
+        .forEach(g => addPickable("群", g.name, g.count + "人", 0, false, () => pickSession("group", g.id, null)));
+    } else {
+      dirCache.friends.filter(u => !kw || String(u.name).toLowerCase().includes(kw)).slice(0, 200)
+        .forEach(u => addPickable("私", u.name, "", 0, false, () => pickSession("private", u.id, null)));
+    }
+  }
+
+  function addLineEmpty(t) {
+    const d = document.createElement("div");
+    d.style.cssText = "color:#777;padding:8px;";
+    d.textContent = t;
+    document.getElementById("dlist").appendChild(d);
+  }
+
+  document.getElementById("dclose").addEventListener("click", () => toggleDrawer(false));
+  document.getElementById("dsearch").addEventListener("input", () => renderDrawerList());
+  document.querySelectorAll(".dtabs button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".dtabs button").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      dtab = btn.dataset.t;
+      renderDrawerList();
+    });
+  });
+  document.getElementById("dlogin").addEventListener("click", async () => {
+    document.getElementById("dtitle").textContent = "正在登录并拉取群与好友...";
+    const r = await apiPost("/api/login", { action: "login" });
+    if (r.sessions) sessions = r.sessions;
+    await refreshDirectory();
+    document.getElementById("dtitle").textContent = r.ok
+      ? `已登录 ${r.nickname}（${r.uin_masked}），${r.group_count} 群 / ${r.friend_count} 好友`
+      : "登录失败：" + (r.error || "请先打开扫码页登录");
+    renderDrawerList();
+  });
+  document.getElementById("dwebui").addEventListener("click", async () => {
+    await apiPost("/api/login", { action: "open_webui" });
+    document.getElementById("dtitle").textContent = "已在浏览器打开 NapCat 登录页，扫码后点「登录 / 同步通讯录」";
+  });
+
   inp.addEventListener("keydown", async (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      // 警戒态下 Esc 不会退出，必须输暗号（防止老板面前误触恢复聊天）
+      if (drawerOpen) { toggleDrawer(false); return; }
       if (mode !== "locked") enterLocked();
+      return;
+    }
+    if (e.key === "F9") {
+      e.preventDefault();
+      if (mode !== "locked") toggleDrawer();
       return;
     }
     if (e.key === "F8") {
@@ -585,8 +802,11 @@
           for (const m of r.messages) {
             if (m.session_index === activeSession || (activeSession < 0 && m.session_index === 0)) {
               renderMessageLines(m, false);
+            } else if (!m.is_self) {
+              unreadMap[m.session_index] = (unreadMap[m.session_index] || 0) + 1;
             }
           }
+          if (drawerOpen) renderDrawerList();
           if ((r.messages || []).length || (r.ambient || []).length) scrollBottom(false);
         } else {
           for (const m of r.messages) hiddenBacklog.push(m);
