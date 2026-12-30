@@ -45,6 +45,24 @@ ANSI = {
 }
 RESET = "\x1b[0m"
 
+SCAN_KEY_MAP = {
+    59: "<F1>", 60: "<F2>", 61: "<F3>", 62: "<F4>", 63: "<F5>",
+    64: "<F6>", 65: "<F7>", 66: "<F8>", 67: "<F9>", 68: "<F10>",
+    133: "<F11>", 134: "<F12>",
+    71: "<HOME>", 72: "<UP>", 73: "<PGUP>", 75: "<LEFT>",
+    77: "<RIGHT>", 79: "<END>", 80: "<DOWN>", 81: "<PGDN>",
+    83: "<DEL>", 15: "<SHIFT_TAB>",
+}
+VT_KEY_MAP = {
+    "\x1b[A": "<UP>", "\x1b[B": "<DOWN>", "\x1b[C": "<RIGHT>", "\x1b[D": "<LEFT>",
+    "\x1b[H": "<HOME>", "\x1b[F": "<END>", "\x1bOH": "<HOME>", "\x1bOF": "<END>",
+    "\x1b[Z": "<SHIFT_TAB>", "\x1b[1~": "<HOME>", "\x1b[4~": "<END>",
+    "\x1b[2~": "<INSERT>", "\x1b[3~": "<DEL>", "\x1b[5~": "<PGUP>", "\x1b[6~": "<PGDN>",
+    "\x1bOP": "<F1>", "\x1bOQ": "<F2>", "\x1bOR": "<F3>", "\x1bOS": "<F4>",
+    "\x1b[15~": "<F5>", "\x1b[17~": "<F6>", "\x1b[18~": "<F7>", "\x1b[19~": "<F8>",
+    "\x1b[20~": "<F9>", "\x1b[21~": "<F10>", "\x1b[23~": "<F11>", "\x1b[24~": "<F12>",
+}
+
 FAKE_HELP = [
     "[help] 直接打字 + 回车 = 发消息；本地指令：",
     "  Tab 或 /ls   打开会话管理器（↑↓ 移动、打字搜群名/好友名、回车进入、Esc/Tab 关闭、Ctrl+R 登录同步）",
@@ -266,22 +284,49 @@ class TerminalUI:
 
     # ---------- 模式切换 ----------
     # ---------- 全屏会话管理器 ----------
+    # ---------- 全屏会话管理器 ----------
     def open_picker(self):
-        try:
-            d = self.http_get("/api/directory", timeout=3)
-            groups = d.get("groups", [])
-            friends = d.get("friends", [])
-            self.sessions = d.get("sessions", self.sessions)
-        except Exception:
-            groups, friends = [], []
-        self.picker_groups = groups
-        self.picker_friends = friends
+        """立即用本地缓存画出列表（零网络阻塞），再后台异步刷新群/好友目录。"""
+        with self.lock:
+            self._open_picker_local()
+        threading.Thread(target=self._refresh_picker_async, args=(False,), daemon=True).start()
+
+    def _open_picker_local(self):
+        # 需在 self.lock 内调用
+        if not hasattr(self, "picker_groups"):
+            self.picker_groups = []
+        if not hasattr(self, "picker_friends"):
+            self.picker_friends = []
         self.mode = "picker"
         self.picker_filter = ""
         self.picker_sel = 0
-        self.rebuild_picker_items()
+        self.picker_msg = ""
+        self.rebuild_picker_items(draw=False)
+        self.draw_picker()
 
-    def rebuild_picker_items(self):
+    def _refresh_picker_async(self, sync_login=False):
+        try:
+            if sync_login:
+                self.http_post("/api/login", {"action": "login"}, timeout=10)
+            d = self.http_get("/api/directory", timeout=4)
+            groups = d.get("groups", [])
+            friends = d.get("friends", [])
+            sessions = d.get("sessions", self.sessions)
+            with self.lock:
+                self.picker_groups = groups
+                self.picker_friends = friends
+                self.sessions = sessions
+                self.picker_msg = f"已同步 {len(groups)} 群 / {len(friends)} 好友" if sync_login else ""
+                if self.mode == "picker":
+                    self.rebuild_picker_items(draw=False)
+                    self.draw_picker()
+        except Exception:
+            with self.lock:
+                if self.mode == "picker" and sync_login:
+                    self.picker_msg = "同步失败（本地后端无响应）"
+                    self.draw_picker()
+
+    def rebuild_picker_items(self, draw=True):
         kw = self.picker_filter.lower()
         items = []
         seen_keys = set()
@@ -292,108 +337,141 @@ class TerminalUI:
             items.append({
                 "kind": s["type"], "label": title, "sub": "已添加",
                 "index": s["index"], "unread": self.unread.get(s["index"], 0),
-                "id": s.get("id"), "fake": s["fake_path"],
+                "id": s.get("id"), "fake": s.get("fake_path", ""),
             })
         for g in getattr(self, "picker_groups", []):
             if ("group", g["id"]) not in seen_keys:
-                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count',0)}人", "id": g["id"], "index": None})
+                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None})
         for u in getattr(self, "picker_friends", []):
             if ("private", u["id"]) not in seen_keys:
                 items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None})
         filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower())]
-        self.picker_items = filtered[:100]
+        self.picker_items = filtered[:200]
         self.picker_sel = max(0, min(self.picker_sel, max(0, len(self.picker_items) - 1)))
-        self.draw_picker()
+        if draw:
+            self.draw_picker()
 
     def draw_picker(self):
+        """绝对行定位逐行绘制，每行严格不超过 cols-1 显示宽度，永不折行、不留残字。"""
         with self.lock:
             cols, rows = self.size()
-            sys.stdout.write(f"\x1b[r\x1b[2J\x1b[H")
-            head = f"[会话管理] 输入筛选 | ↑↓/Tab 移动 | 回车进入 | Ctrl+R 同步 | Esc 关闭    筛选: {self.picker_filter}"
-            sys.stdout.write("\x1b[97m" + head[:cols-1] + RESET + "\r\n")
-            sys.stdout.write("\x1b[90m" + "-" * min(cols - 1, 100) + RESET + "\r\n")
-            max_rows = max(3, rows - 4)
-            start = max(0, min(self.picker_sel - max_rows // 2, len(self.picker_items) - max_rows))
-            start = max(0, start)
+            cols = max(30, cols)
+            rows = max(6, rows)
+            max_w = max(20, cols - 2)
+            out = ["\x1b[r\x1b[?25l\x1b[2J\x1b[H"]
+
+            # 第 1 行：标题
+            title = clip_w("[会话管理] 群聊与私聊窗口（直接打字筛选）", max_w)
+            out.append("\x1b[1;1H\x1b[97m" + title + RESET + "\x1b[K")
+
+            # 第 2 行：筛选条件与统计
+            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项", max_w)
+            out.append("\x1b[2;1H\x1b[90m" + stat + RESET + "\x1b[K")
+
+            # 列表区：第 3 行到倒数第 2 行
+            max_rows = max(1, rows - 3)
+            start = max(0, min(self.picker_sel - max_rows // 2, max(0, len(self.picker_items) - max_rows)))
             window = self.picker_items[start:start + max_rows]
+
+            for r in range(3, 3 + max_rows):
+                out.append(f"\x1b[{r};1H\x1b[0m\x1b[K")
+
             if not window:
-                sys.stdout.write("\x1b[90m（暂无匹配项；按 Ctrl+R 从 NapCat 同步群和好友，或输入数字群号后按 Enter 直接添加）\x1b[J" + RESET)
-            for i, it in enumerate(window):
-                real_i = start + i
-                tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
-                ur = f" [未读 {it['unread']}]" if it.get("unread") else ""
-                cur = " <当前>" if it.get("index") == self.active_session else ""
-                line = f"[{tag}] {it['label']}  ({it['sub']}){ur}{cur}"
-                line = clip_w(line, max(10, cols - 6))
-                prefix = "> " if real_i == self.picker_sel else "  "
-                if real_i == self.picker_sel:
-                    sys.stdout.write("\x1b[7m" + prefix + line + "\x1b[0m" + "\r\n")
-                else:
-                    sys.stdout.write(prefix + line + "\r\n")
+                empty_txt = "  （无匹配项。输入群号回车直接添加；按 Esc 返回聊天）"
+                out.append(f"\x1b[3;1H\x1b[90m" + clip_w(empty_txt, max_w) + RESET)
+            else:
+                for i, it in enumerate(window):
+                    real_i = start + i
+                    r = 3 + i
+                    tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
+                    ur = f" [未读{it['unread']}]" if it.get("unread") else ""
+                    cur = " <当前>" if it.get("index") == self.active_session else ""
+                    line = f"[{tag}] {it['label']} ({it['sub']}){ur}{cur}"
+                    if real_i == self.picker_sel:
+                        bar = "> " + line
+                        bar = clip_w(bar, max_w)
+                        pad = " " * max(0, max_w - text_w(bar))
+                        out.append(f"\x1b[{r};1H\x1b[7m" + bar + pad + RESET)
+                    else:
+                        body = "  " + clip_w(line, max_w - 2)
+                        out.append(f"\x1b[{r};1H" + body + "\x1b[K")
+
+            # 最后一行：操作提示与同步状态
+            foot = "↑↓/Tab 移动  Enter 进入  Ctrl+R 同步  Esc 返回"
+            if self.picker_msg:
+                foot += " | " + self.picker_msg
+            out.append(f"\x1b[{rows};1H\x1b[90m" + clip_w(foot, max_w) + RESET + "\x1b[K")
+            sys.stdout.write("".join(out))
             sys.stdout.flush()
 
     def handle_picker_key(self, ch):
-        # 必须在锁内调用
-        if ch in ("\x00", "\xe0"):
-            sc = msvcrt.getwch()
-            if sc == "72" or sc == "\x0f":  # Up arrow or Shift+Tab
-                self.picker_sel = max(0, self.picker_sel - 1)
-            elif sc == "80":  # Down arrow
-                self.picker_sel = min(max(0, len(self.picker_items) - 1), self.picker_sel + 1)
+        """只处理本地状态并画图，返回需要锁外执行的动作名或 None。"""
+        if ch == "<UP>" or ch == "<SHIFT_TAB>":
+            if self.picker_items:
+                self.picker_sel = (self.picker_sel - 1) % len(self.picker_items)
             self.draw_picker()
-            return
-        if ch == "\t":
-            # 在会话列表内 Tab 向下循环移动选中项
+            return None
+        if ch == "<DOWN>" or ch == "\t":
             if self.picker_items:
                 self.picker_sel = (self.picker_sel + 1) % len(self.picker_items)
             self.draw_picker()
-            return
+            return None
+        if ch == "<PGUP>":
+            self.picker_sel = max(0, self.picker_sel - 10)
+            self.draw_picker()
+            return None
+        if ch == "<PGDN>":
+            self.picker_sel = min(max(0, len(self.picker_items) - 1), self.picker_sel + 10)
+            self.draw_picker()
+            return None
         if ch == "\x1b":
             self.close_picker()
-            return
+            return None
         if ch == "\x03":
             self.stop_event.set()
-            return
-        if ch == "\x12":  # Ctrl+R 登录并同步
-            try:
-                r = self.http_post("/api/login", {"action": "login"}, timeout=15)
-                if r.get("ok"):
-                    d = self.http_get("/api/directory", timeout=8)
-                    self.picker_groups = d.get("groups", [])
-                    self.picker_friends = d.get("friends", [])
-                    self.sessions = d.get("sessions", self.sessions)
-            except Exception:
-                pass
-            self.rebuild_picker_items()
-            return
+            return None
+        if ch == "\x12":  # Ctrl+R 后台同步通讯录
+            self.picker_msg = "正在同步通讯录..."
+            self.draw_picker()
+            return "picker_sync"
         if ch in ("\x08", "\x7f"):
             self.picker_filter = self.picker_filter[:-1]
-            self.rebuild_picker_items()
-            return
+            self.picker_sel = 0
+            self.rebuild_picker_items(draw=False)
+            self.draw_picker()
+            return None
         if ch in ("\r", "\n"):
-            self.picker_choose()
-            return
-        if ord(ch) >= 32:
+            return self.picker_choose()
+        if ch.startswith("<") and ch.endswith(">"):
+            return None  # 其他特殊键忽略
+        if ch and ord(ch[0]) >= 32:
             self.picker_filter += ch
             self.picker_sel = 0
-            self.rebuild_picker_items()
+            self.rebuild_picker_items(draw=False)
+            self.draw_picker()
+        return None
 
     def picker_choose(self):
-        # 无匹配但筛选内容是纯数字 -> 当作群号直接添加
-        if not self.picker_items and self.picker_filter.isdigit():
-            self.select_target("group", int(self.picker_filter))
-            self.close_picker()
-            return
+        """本地已有会话立即切换返回（零网络）；新群/好友返回动作交给外层锁外执行。"""
         if not self.picker_items:
-            return
+            if self.picker_filter.isdigit():
+                return f"picker_add_id:{self.picker_filter}"
+            return None
         it = self.picker_items[self.picker_sel]
         if it.get("index") is not None:
             self.active_session = it["index"]
             self.unread[self.active_session] = 0
             self.close_picker()
-            return
-        self.select_target(it["kind"], int(it["id"]))
-        self.close_picker()
+            return None
+        return f"picker_choose_id:{it['kind']}:{it['id']}"
+
+    def close_picker(self):
+        self.mode = "normal"
+        sys.stdout.write("\x1b[r\x1b[?25h")
+        self.cols, self.rows = self.size()
+        sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
+        self.wipe_screen(self.fake_boot_lines())
+        self.draw_bottom(force=True)
 
     # ---------- 终端内嵌二维码登录 ----------
     def enter_qr_mode(self, try_auto=True):
@@ -591,13 +669,6 @@ class TerminalUI:
                         self.qr_status_text = f"获取二维码失败：{str(e)[:60]}（按 R 重试）"
                         self.draw_qr_screen()
             self.stop_event.wait(0.4)
-
-    def close_picker(self):
-        self.mode = "normal"
-        self.cols, self.rows = self.size()
-        sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
-        self.wipe_screen(self.fake_boot_lines())
-        self.draw_bottom(force=True)
 
     def select_target(self, stype, sid):
         try:
@@ -957,120 +1028,230 @@ class TerminalUI:
             time.sleep(0.16)
 
     # ---------- 键盘读取（msvcrt 批量读取，兼容中文输入法一次上屏多字） ----------
+    # ---------- 键盘读取（所有 msvcrt 读取集中在 key_worker 线程且绝不持锁） ----------
+    def _wait_kbhit(self, timeout_ms):
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            try:
+                if msvcrt.kbhit():
+                    return True
+            except Exception:
+                return False
+            time.sleep(0.003)
+        return False
+
+    def _read_key_event(self):
+        """读取一个完整按键并转为 token（普通字符或 <UP>/<F2> 等）。绝不返回半个扫描码序列。"""
+        if getattr(self, "_key_pushback", None):
+            return self._key_pushback.pop(0)
+        try:
+            ch = msvcrt.getwch()
+        except KeyboardInterrupt:
+            return "\x03"
+        except Exception:
+            return ""
+        if not ch:
+            return ""
+
+        # Win32 控制台扫描码（前缀 0x00 或 0xE0）
+        if ch in ("\x00", "\xe0"):
+            if self._wait_kbhit(80):
+                try:
+                    sc = msvcrt.getwch()
+                    return SCAN_KEY_MAP.get(ord(sc), "")
+                except Exception:
+                    return ""
+            return ""
+
+        # ANSI/VT 转义序列（部分终端配置下方向键为 ESC [ A）
+        if ch == "\x1b":
+            if not self._wait_kbhit(25):
+                return "\x1b"
+            try:
+                nxt = msvcrt.getwch()
+            except Exception:
+                return "\x1b"
+            if nxt in ("[", "O"):
+                seq = ch + nxt
+                # 读到终止字节（字母或 ~）
+                for _ in range(8):
+                    if not self._wait_kbhit(25):
+                        break
+                    c = msvcrt.getwch()
+                    seq += c
+                    if seq in VT_KEY_MAP:
+                        return VT_KEY_MAP[seq]
+                    if c.isalpha() or c == "~":
+                        break
+                return ""
+            else:
+                # 单独的 Esc 后紧跟着普通字符，放回队列下次处理，不能吞掉
+                if not hasattr(self, "_key_pushback"):
+                    self._key_pushback = []
+                self._key_pushback.append(nxt)
+                return "\x1b"
+        return ch
+
     def key_worker(self):
         while not self.stop_event.is_set():
-            try:
-                ch = msvcrt.getwch()
-            except Exception:
-                time.sleep(0.02)
+            token = self._read_key_event()
+            if not token:
                 continue
-            self.handle_key(ch)
-            # 同批次连读，防止 IME 整段提交丢字
-            drained = 0
-            while msvcrt.kbhit() and drained < 64:
-                c2 = msvcrt.getwch()
-                self.handle_key(c2)
-                drained += 1
+            try:
+                self.handle_key(token)
+            except Exception as e:
+                # 单个按键异常绝不能杀死键盘线程
+                try:
+                    self.write_lines([{"kind": "red", "text": f"[input error] {e}"}], force=True)
+                except Exception:
+                    pass
+
+    def _local_clear_shred(self):
+        self.wipe_screen(self.fake_boot_lines())
 
     def handle_key(self, ch):
+        """纯 token 状态机：函数体内绝不调用 msvcrt，绝不在 self.lock 内发网络请求。"""
         action = None
         arg = None
         with self.lock:
+            # ---- QR 扫码界面 ----
             if self.mode == "qr":
-                if ch in ("\x00", "\xe0"):
-                    msvcrt.getwch()
+                if ch.startswith("<") and ch.endswith(">"):
                     return
-                if ch == "\x1b" or ch in ("q", "Q"):
+                if ch in ("\x1b", "q", "Q"):
                     self.exit_qr_mode()
-                    return
-                if ch in ("r", "R", "\r", " "):
+                elif ch in ("r", "R", "\r", " "):
                     self.qr_try_auto = False
                     self.qr_refresh_requested = True
                     self.qr_status_text = "手动刷新中..."
                     self.draw_qr_screen()
-                    return
-                if ch in ("\x03", "\x1c"):
+                elif ch in ("\x03", "\x1c"):
                     self.exit_qr_mode()
-                    return
                 return
+
+            # ---- 会话选择器界面 ----
             if self.mode == "picker":
-                self.handle_picker_key(ch)
-                return
-            if ch == "\t":
-                self.open_picker()
-                return
-            if ch in ("\x00", "\xe0"):
-                sc = msvcrt.getwch()
-                if self.mode == "tail" and sc != "66":
-                    return
-                if sc == "60":
-                    self.switch_rel(1)
-                elif sc == "84" or sc == "61":
-                    self.switch_rel(-1)
-                elif sc == "62":
-                    self.clear_shred()
-                elif sc == "65":
-                    self.blind = not self.blind
-                    self.draw_bottom(force=True)
-                elif sc == "66":
-                    if self.mode == "normal":
-                        self.enter_tail()
+                action = self.handle_picker_key(ch)
+                arg = action
+
+            else:
+                # ---- 普通聊天 / 警戒 / 只读流 ----
+                if ch == "\t" or ch == "<TAB>":
+                    if self.mode != "locked":
+                        self._open_picker_local()
+                    action = "picker_bg_fetch"
+
+                elif ch.startswith("<") and ch.endswith(">"):
+                    if ch == "<F2>":
+                        if self.mode == "normal":
+                            self.switch_rel(1)
+                    elif ch in ("<F3>", "<SHIFT_TAB>"):
+                        if self.mode == "normal":
+                            self.switch_rel(-1)
+                    elif ch == "<F4>":
+                        if self.mode != "locked":
+                            self._local_clear_shred()
+                            action = "clear_remote"
+                    elif ch == "<F7>":
+                        if self.mode != "locked":
+                            self.blind = not self.blind
+                            self.draw_bottom(force=True)
+                    elif ch == "<F8>":
+                        if self.mode == "normal":
+                            self.enter_tail()
+                        elif self.mode == "tail":
+                            self.exit_tail()
+                    elif ch == "<F9>":
+                        if self.mode == "normal":
+                            action = "scene"
+                    elif ch == "<LEFT>":
+                        if self.mode != "tail":
+                            self.inp.pos = max(0, self.inp.pos - 1)
+                            self.draw_bottom()
+                    elif ch == "<RIGHT>":
+                        if self.mode != "tail":
+                            self.inp.pos = min(len(self.inp.buf), self.inp.pos + 1)
+                            self.draw_bottom()
+                    elif ch == "<HOME>":
+                        if self.mode != "tail":
+                            self.inp.pos = 0
+                            self.draw_bottom()
+                    elif ch == "<END>":
+                        if self.mode != "tail":
+                            self.inp.pos = len(self.inp.buf)
+                            self.draw_bottom()
+                    elif ch == "<DEL>":
+                        if self.mode != "tail":
+                            self.inp.delete()
+                            self.draw_bottom()
+
+                elif ch == "\x1b":
+                    if self.mode in ("normal", "tail"):
+                        self.enter_locked()
+
+                elif ch == "\x1c":  # Ctrl+\ 万能备用键
+                    if self.mode == "locked":
+                        self.exit_locked()
                     elif self.mode == "tail":
                         self.exit_tail()
-                elif sc == "67":
-                    action = "scene"
-                elif sc == "75":
-                    self.inp.pos = max(0, self.inp.pos - 1)
-                    self.draw_bottom()
-                elif sc == "77":
-                    self.inp.pos = min(len(self.inp.buf), self.inp.pos + 1)
-                    self.draw_bottom()
-                elif sc == "71":
-                    self.inp.pos = 0
-                    self.draw_bottom()
-                elif sc == "79":
-                    self.inp.pos = len(self.inp.buf)
-                    self.draw_bottom()
-                elif sc == "83":
-                    self.inp.delete()
-                    self.draw_bottom()
-            elif ch == "\x1b":
-                if self.mode in ("normal", "tail"):
-                    self.enter_locked()
-            elif ch == "\x1c":  # Ctrl+\
-                if self.mode == "locked":
-                    self.exit_locked()
-                elif self.mode == "tail":
-                    self.exit_tail()
-                else:
-                    self.clear_shred()
-            elif ch == "\x03":
-                self.stop_event.set()
-            elif self.mode != "tail":
-                if ch in ("\r", "\n"):
-                    val = self.inp.text
-                    self.inp.clear()
-                    if self.mode == "locked":
-                        if val.strip() == self.unlock_code:
-                            self.exit_locked()
-                        else:
-                            self.fake_shell(val)
                     else:
-                        action = "normal_input"
-                        arg = val
-                elif ch in ("\x08", "\x7f"):
-                    self.inp.backspace()
-                    self.draw_bottom()
-                elif ord(ch) >= 32:
-                    self.inp.insert(ch)
-                    self.draw_bottom()
+                        self._local_clear_shred()
+                        action = "clear_remote"
 
-        # 网络调用放在锁外，避免阻塞后台日志线程
-        if action == "normal_input" and arg.strip():
-            self.handle_normal_input(arg)
-        elif action == "scene":
-            self.cycle_scene()
-        self.draw_bottom()
+                elif ch == "\x03":
+                    self.stop_event.set()
+
+                elif self.mode != "tail":
+                    if ch in ("\r", "\n"):
+                        val = self.inp.text
+                        self.inp.clear()
+                        if self.mode == "locked":
+                            if val.strip() == self.unlock_code:
+                                self.exit_locked()
+                            else:
+                                self.fake_shell(val)
+                        else:
+                            action = "normal_input"
+                            arg = val
+                    elif ch in ("\x08", "\x7f"):
+                        self.inp.backspace()
+                        self.draw_bottom()
+                    elif ord(ch[0]) >= 32:
+                        self.inp.insert(ch)
+                        self.draw_bottom()
+
+        # ================= 锁外执行网络动作 =================
+        try:
+            if action == "normal_input" and arg and arg.strip():
+                self.handle_normal_input(arg)
+            elif action == "scene":
+                self.cycle_scene()
+            elif action == "clear_remote":
+                try:
+                    r = self.http_post("/api/clear", {}, timeout=3)
+                    with self.lock:
+                        self.last_seq = r.get("last_seq", self.last_seq)
+                except Exception:
+                    pass
+            elif action == "picker_bg_fetch":
+                threading.Thread(target=self._refresh_picker_async, args=(False,), daemon=True).start()
+            elif action == "picker_sync":
+                threading.Thread(target=self._refresh_picker_async, args=(True,), daemon=True).start()
+            elif isinstance(action, str) and action.startswith("picker_add_id:"):
+                qid = int(action.split(":", 1)[1])
+                self.select_target("group", qid)
+                with self.lock:
+                    self.close_picker()
+            elif isinstance(action, str) and action.startswith("picker_choose_id:"):
+                _, stype, sid = action.split(":", 2)
+                self.select_target(stype, int(sid))
+                with self.lock:
+                    self.close_picker()
+        except Exception:
+            pass
+
+        if self.mode == "normal":
+            self.draw_bottom()
 
     def cycle_scene(self):
         try:
