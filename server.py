@@ -658,6 +658,68 @@ class BridgeState:
             self.recent_sent.append((text, time.time()))
         self.push_message(stype, sid, sid, "", text, is_self=True)
 
+    def get_history(self, session_index, count=15):
+        """按 session_index 拉取对应群/好友最近聊天记录并渲染为场景行。"""
+        count = max(1, min(50, int(count)))
+        sess = self.get_session(session_index)
+        if not sess:
+            return {"ok": False, "error": "session not found", "lines": []}
+        stype, sid = sess["type"], sess["id"]
+        if stype == "demo":
+            return {"ok": True, "lines": [{"kind": "dim", "text": "[history] local demo session"}], "count": 0}
+
+        endpoint = "/get_group_msg_history" if stype == "group" else "/get_friend_msg_history"
+        payload = {"group_id": sid, "count": count} if stype == "group" else {"user_id": sid, "count": count}
+        # NapCat 的 schema 中 group_id / user_id 接受 string 或 number，传字符串最稳妥
+        payload = {k: str(v) if k != "count" else v for k, v in payload.items()}
+
+        j = None
+        last_err = None
+        for _ in range(2):
+            try:
+                j = self.call_onebot(endpoint, payload, timeout=15)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(0.4)
+        if last_err is not None or not isinstance(j, dict):
+            return {"ok": True, "count": 0,
+                    "lines": [{"kind": "dim", "text": f"[cache] 历史消息暂未同步（{str(last_err)[:40]}），可直接发送"}]}
+        data = j.get("data")
+        if not isinstance(data, dict):
+            return {"ok": True, "count": 0,
+                    "lines": [{"kind": "dim", "text": f"[cache] 该会话本地暂无更多历史缓存，可直接发送"}]}
+
+        msgs = data.get("messages") or []
+        self_uin = str(self.login_info.get("user_id") or self.last_uin or "")
+        out_lines = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            sender = m.get("sender") or {}
+            nick = str(sender.get("card") or sender.get("nickname") or "").strip()
+            sender_name = nick[:4] if nick else str(m.get("user_id", ""))[-4:]
+            try:
+                ts_sec = int(m.get("time") or time.time())
+                tstr = time.strftime("%H:%M:%S", time.localtime(ts_sec))
+            except Exception:
+                tstr = time.strftime("%H:%M:%S")
+            text, _img = self.extract_text(m)
+            if not text:
+                text = clean_cq_text(str(m.get("raw_message") or ""))
+            if not text:
+                continue
+            is_self = bool(self_uin and str(m.get("user_id")) == self_uin)
+            item = {
+                "module": sender_name, "sender_name": sender_name,
+                "text": text, "is_self": is_self, "time": tstr,
+            }
+            out_lines.extend(self.engine.format_chat(item))
+
+        header = [{"kind": "dim", "text": f"---- history: {len(out_lines)} rows ----"}]
+        return {"ok": True, "count": len(msgs), "lines": header + out_lines}
+
     # ---------------- 本地演示模式（不连 QQ 也能测试界面和老板键） ----------------
     def start_demo(self):
         with self.lock:
@@ -729,11 +791,40 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _read_chunked_body(self):
+        data = bytearray()
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                break
+            size_part = line.split(b";", 1)[0].strip()
+            try:
+                sz = int(size_part, 16)
+            except ValueError:
+                break
+            if sz == 0:
+                # 读取并丢弃 trailer 头，直到空行
+                while True:
+                    tl = self.rfile.readline(65536)
+                    if tl in (b"\r\n", b"\n", b""):
+                        break
+                break
+            chunk = self.rfile.read(sz)
+            data.extend(chunk)
+            self.rfile.read(2)  # 每个块末尾的 \r\n
+        return bytes(data)
+
     def _read_json(self):
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw) if raw else {}
+            te = self.headers.get("Transfer-Encoding", "").lower()
+            if "chunked" in te:
+                raw = self._read_chunked_body()
+            else:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+            if not raw:
+                return {}
+            return json.loads(raw.decode("utf-8"))
         except Exception:
             return {}
 
@@ -970,6 +1061,13 @@ class Handler(BaseHTTPRequestHandler):
             if STATE.cfg["fake_log_enabled"]:
                 STATE.start_ambient_worker()
             self._send_json({"ok": True, "fake_log_enabled": STATE.cfg["fake_log_enabled"]})
+            return
+
+        if path == "/api/history":
+            idx = body.get("session_index", -1)
+            cnt = body.get("count", 15)
+            res = STATE.get_history(idx, cnt)
+            self._send_json(res)
             return
 
         if path == "/api/send":

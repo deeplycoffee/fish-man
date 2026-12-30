@@ -156,3 +156,8 @@ QQ 群 / 好友 <--> NapCatQQ (OneBot 11)
 ## License
 
 MIT
+
+## 🆕 实时收消息与自动历史加载
+
+- 后端完整支持解析 Node HTTP 客户端的 `Transfer-Encoding: chunked` 请求体，NapCat `httpClients` 实时推送不再被丢弃。
+- 打开/切换任何群聊或私聊会话（`Tab` 回车、`F2/F3`、`/g`、`/p`、`/u`）都会**自动拉取最近 15 条历史消息**穿插显示在当前数据场景中；输入 `/history [条数]` 可手动重新拉取（最多 50 条）。历史消息不回写进实时队列，避免重复滚动。

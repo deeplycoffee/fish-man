@@ -462,7 +462,7 @@ class TerminalUI:
             self.active_session = it["index"]
             self.unread[self.active_session] = 0
             self.close_picker()
-            return None
+            return "load_history"
         return f"picker_choose_id:{it['kind']}:{it['id']}"
 
     def close_picker(self):
@@ -786,6 +786,20 @@ class TerminalUI:
         self.write_lines(out, force=True)
 
     # ---------- 指令与消息发送 ----------
+    def load_history_lines(self, count=15):
+        """打开/切换会话后自动拉取最近聊天记录并输出（锁外请求）。"""
+        if self.active_session < 0:
+            return
+        try:
+            r = self.http_post("/api/history", {"session_index": self.active_session, "count": count}, timeout=20)
+            lines = r.get("lines") or []
+        except Exception:
+            lines = []
+        with self.lock:
+            if self.mode == "normal" and lines:
+                self.write_lines(lines, force=True)
+                self.draw_bottom()
+
     def handle_normal_input(self, raw):
         s = raw.strip()
         if not s:
@@ -856,13 +870,16 @@ class TerminalUI:
             return
         if cmd == "/next" or (cmd == "/u" and len(parts) < 2):
             self.switch_rel(1)
+            self.load_history_lines()
             return
         if cmd == "/prev":
             self.switch_rel(-1)
+            self.load_history_lines()
             return
         if cmd == "/u" and len(parts) >= 2:
             try:
                 self.set_session(int(parts[1]))
+                self.load_history_lines()
             except Exception:
                 pass
             return
@@ -886,6 +903,7 @@ class TerminalUI:
                 self.sessions = b.get("sessions", self.sessions)
                 self.last_seq = b.get("last_seq", self.last_seq)
                 self.wipe_screen(self.fake_boot_lines())
+                self.load_history_lines()
                 if msg:
                     self.send_text(msg)
             except Exception:
@@ -902,10 +920,17 @@ class TerminalUI:
                 self.sessions = b.get("sessions", self.sessions)
                 self.last_seq = b.get("last_seq", self.last_seq)
                 self.wipe_screen(self.fake_boot_lines())
+                self.load_history_lines()
                 if msg:
                     self.send_text(msg)
             except Exception:
                 pass
+            return
+        if cmd == "/history":
+            cnt = 15
+            if len(parts) >= 2 and parts[1].isdigit():
+                cnt = max(1, min(50, int(parts[1])))
+            self.load_history_lines(cnt)
             return
         if cmd == "/back":
             try:
@@ -1029,19 +1054,31 @@ class TerminalUI:
 
     # ---------- 键盘读取（msvcrt 批量读取，兼容中文输入法一次上屏多字） ----------
     # ---------- 键盘读取（所有 msvcrt 读取集中在 key_worker 线程且绝不持锁） ----------
-    def _wait_kbhit(self, timeout_ms):
+    def _input_pending(self):
+        """优先用 Win32 GetNumberOfConsoleInputEvents（ConPTY 下 kbhit 不可靠），失败再退回 kbhit。"""
+        try:
+            k32 = ctypes.windll.kernel32
+            h = k32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+            n = ctypes.c_ulong(0)
+            if k32.GetNumberOfConsoleInputEvents(h, ctypes.byref(n)):
+                return int(n.value)
+        except Exception:
+            pass
+        try:
+            return 1 if msvcrt.kbhit() else 0
+        except Exception:
+            return 0
+
+    def _wait_input(self, timeout_ms):
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            try:
-                if msvcrt.kbhit():
-                    return True
-            except Exception:
-                return False
+            if self._input_pending() > 0:
+                return True
             time.sleep(0.003)
         return False
 
     def _read_key_event(self):
-        """读取一个完整按键并转为 token（普通字符或 <UP>/<F2> 等）。绝不返回半个扫描码序列。"""
+        """读取一个完整按键并转为 token（普通字符或 <UP>/<F2> 等）。绝不依赖 msvcrt.kbhit 判断扫描码。"""
         if getattr(self, "_key_pushback", None):
             return self._key_pushback.pop(0)
         try:
@@ -1053,19 +1090,17 @@ class TerminalUI:
         if not ch:
             return ""
 
-        # Win32 控制台扫描码（前缀 0x00 或 0xE0）
+        # Win32 控制台扫描码（ConPTY 下前缀为 '\xe0' 即 'à' 或 '\x00'）：直接读第二字节，绝不查 kbhit
         if ch in ("\x00", "\xe0"):
-            if self._wait_kbhit(80):
-                try:
-                    sc = msvcrt.getwch()
-                    return SCAN_KEY_MAP.get(ord(sc), "")
-                except Exception:
-                    return ""
-            return ""
+            try:
+                sc = msvcrt.getwch()
+                return SCAN_KEY_MAP.get(ord(sc), "")
+            except Exception:
+                return ""
 
-        # ANSI/VT 转义序列（部分终端配置下方向键为 ESC [ A）
+        # ANSI/VT 转义序列（仅当确有序列跟随时才消费，用 GetNumberOfConsoleInputEvents 判断）
         if ch == "\x1b":
-            if not self._wait_kbhit(25):
+            if not self._wait_input(30):
                 return "\x1b"
             try:
                 nxt = msvcrt.getwch()
@@ -1073,11 +1108,15 @@ class TerminalUI:
                 return "\x1b"
             if nxt in ("[", "O"):
                 seq = ch + nxt
-                # 读到终止字节（字母或 ~）
                 for _ in range(8):
-                    if not self._wait_kbhit(25):
+                    if seq in VT_KEY_MAP:
+                        return VT_KEY_MAP[seq]
+                    if not self._wait_input(30):
                         break
-                    c = msvcrt.getwch()
+                    try:
+                        c = msvcrt.getwch()
+                    except Exception:
+                        break
                     seq += c
                     if seq in VT_KEY_MAP:
                         return VT_KEY_MAP[seq]
@@ -1085,7 +1124,6 @@ class TerminalUI:
                         break
                 return ""
             else:
-                # 单独的 Esc 后紧跟着普通字符，放回队列下次处理，不能吞掉
                 if not hasattr(self, "_key_pushback"):
                     self._key_pushback = []
                 self._key_pushback.append(nxt)
@@ -1145,9 +1183,11 @@ class TerminalUI:
                     if ch == "<F2>":
                         if self.mode == "normal":
                             self.switch_rel(1)
+                            action = "load_history"
                     elif ch in ("<F3>", "<SHIFT_TAB>"):
                         if self.mode == "normal":
                             self.switch_rel(-1)
+                            action = "load_history"
                     elif ch == "<F4>":
                         if self.mode != "locked":
                             self._local_clear_shred()
@@ -1237,16 +1277,20 @@ class TerminalUI:
                 threading.Thread(target=self._refresh_picker_async, args=(False,), daemon=True).start()
             elif action == "picker_sync":
                 threading.Thread(target=self._refresh_picker_async, args=(True,), daemon=True).start()
+            elif action == "load_history":
+                self.load_history_lines()
             elif isinstance(action, str) and action.startswith("picker_add_id:"):
                 qid = int(action.split(":", 1)[1])
                 self.select_target("group", qid)
                 with self.lock:
                     self.close_picker()
+                self.load_history_lines()
             elif isinstance(action, str) and action.startswith("picker_choose_id:"):
                 _, stype, sid = action.split(":", 2)
                 self.select_target(stype, int(sid))
                 with self.lock:
                     self.close_picker()
+                self.load_history_lines()
         except Exception:
             pass
 
