@@ -65,7 +65,7 @@ VT_KEY_MAP = {
 
 FAKE_HELP = [
     "[help] 直接打字 + 回车 = 发消息；本地指令：",
-    "  Tab 或 /ls   打开会话管理器（↑↓ 移动、打字搜群名/好友名、回车进入、Esc/Tab 关闭、Ctrl+R 登录同步）",
+    "  Tab 或 /ls   会话管理器（未读优先排序并显示未读数/预览；↑↓/Tab 移动、打字搜群名、回车进入、Ctrl+R 同步）",
     "  /login       检查登录并同步群列表与好友列表；/webui 打开 NapCat 扫码登录页",
     "  /g 关键词 消息  用群名关键词切群发消息（如 /g 摸鱼 今晚走吗），也支持群号；/p 关键词 消息 私聊",
     "  Esc          老板警戒态（假 CMD 伪装，敲命令只回假结果；输 exit 或暗号 moyu 或 Ctrl+\\ 返回聊天）",
@@ -331,28 +331,57 @@ class TerminalUI:
                     self.picker_msg = "同步失败（本地后端无响应）"
                     self.draw_picker()
 
+    def _local_read(self, idx):
+        self.unread[idx] = 0
+        for s in self.sessions:
+            if s.get("index") == idx:
+                s["unread"] = 0
+
     def rebuild_picker_items(self, draw=True):
         kw = self.picker_filter.lower()
+        prev_sel_key = None
+        if 0 <= self.picker_sel < len(self.picker_items):
+            pit = self.picker_items[self.picker_sel]
+            prev_sel_key = (pit.get("kind"), pit.get("id"))
+        prev_filter = getattr(self, "_picker_last_filter", None)
+
         items = []
         seen_keys = set()
         for s in self.sessions:
             title = s.get("title") or self.fake_path_for(s["index"])
             key = (s["type"], s.get("id"))
             seen_keys.add(key)
+            lm = s.get("last_msg") or {}
+            preview = f"{lm.get('sender', '')}:{lm.get('text', '')}" if lm else ""
             items.append({
                 "kind": s["type"], "label": title, "sub": "已添加",
-                "index": s["index"], "unread": self.unread.get(s["index"], 0),
+                "index": s["index"], "unread": s.get("unread", self.unread.get(s["index"], 0)),
+                "preview": preview, "last_ts": s.get("last_ts", 0) or 0,
                 "id": s.get("id"), "fake": s.get("fake_path", ""),
             })
         for g in getattr(self, "picker_groups", []):
             if ("group", g["id"]) not in seen_keys:
-                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None})
+                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0})
         for u in getattr(self, "picker_friends", []):
             if ("private", u["id"]) not in seen_keys:
-                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None})
-        filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower())]
+                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0})
+
+        # 未读优先：有未读的排最前（未读数多者优先，同数按最新消息时间），其余保持原顺序
+        items.sort(key=lambda it: (0 if it.get("unread", 0) > 0 else 1, -(it.get("unread") or 0), -(it.get("last_ts") or 0)))
+        filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower()) or (kw in str(it.get("preview", "")).lower())]
         self.picker_items = filtered[:200]
-        self.picker_sel = max(0, min(self.picker_sel, max(0, len(self.picker_items) - 1)))
+        self._picker_last_filter = self.picker_filter
+
+        # 后台轮询刷新时尽量保持当前光标指向同一项，不随重排乱跳
+        if prev_sel_key is not None and prev_filter == self.picker_filter:
+            for i, it in enumerate(self.picker_items):
+                if (it.get("kind"), it.get("id")) == prev_sel_key:
+                    self.picker_sel = i
+                    break
+            else:
+                self.picker_sel = max(0, min(self.picker_sel, max(0, len(self.picker_items) - 1)))
+        else:
+            self.picker_sel = max(0, min(self.picker_sel, max(0, len(self.picker_items) - 1)))
         if draw:
             self.draw_picker()
 
@@ -370,7 +399,8 @@ class TerminalUI:
             out.append("\x1b[1;1H\x1b[97m" + title + RESET + "\x1b[K")
 
             # 第 2 行：筛选条件与统计
-            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项", max_w)
+            unread_total = sum(1 for it in self.picker_items if it.get("unread"))
+            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（未读优先）", max_w)
             out.append("\x1b[2;1H\x1b[90m" + stat + RESET + "\x1b[K")
 
             # 列表区：第 3 行到倒数第 2 行
@@ -389,17 +419,20 @@ class TerminalUI:
                     real_i = start + i
                     r = 3 + i
                     tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
-                    ur = f" [未读{it['unread']}]" if it.get("unread") else ""
+                    has_unread = bool(it.get("unread"))
+                    ur = f" [未读{it['unread']}]" if has_unread else ""
                     cur = " <当前>" if it.get("index") == self.active_session else ""
-                    line = f"[{tag}] {it['label']} ({it['sub']}){ur}{cur}"
+                    pv = f"  {it['preview']}" if has_unread and it.get("preview") else ""
+                    line = f"[{tag}] {it['label']}{ur}{cur}{pv}"
+                    row_color = "\x1b[93m" if has_unread else "\x1b[0m"
                     if real_i == self.picker_sel:
                         bar = "> " + line
                         bar = clip_w(bar, max_w)
                         pad = " " * max(0, max_w - text_w(bar))
-                        out.append(f"\x1b[{r};1H\x1b[7m" + bar + pad + RESET)
+                        out.append(f"\x1b[{r};1H{row_color}\x1b[7m" + bar + pad + RESET)
                     else:
                         body = "  " + clip_w(line, max_w - 2)
-                        out.append(f"\x1b[{r};1H" + body + "\x1b[K")
+                        out.append(f"\x1b[{r};1H{row_color}" + body + "\x1b[K")
 
             # 最后一行：操作提示与同步状态
             foot = "↑↓/Tab 移动  Enter 进入  Ctrl+R 同步  Esc 返回"
@@ -465,7 +498,7 @@ class TerminalUI:
         it = self.picker_items[self.picker_sel]
         if it.get("index") is not None:
             self.active_session = it["index"]
-            self.unread[self.active_session] = 0
+            self._local_read(self.active_session)
             self.close_picker()
             return "load_history"
         return f"picker_choose_id:{it['kind']}:{it['id']}"
@@ -679,7 +712,7 @@ class TerminalUI:
         try:
             r = self.http_post("/api/session", {"type": stype, "id": sid})
             self.active_session = r["session_index"]
-            self.unread[self.active_session] = 0
+            self._local_read(self.active_session)
             b = self.http_get("/api/bootstrap")
             self.sessions = b.get("sessions", self.sessions)
             self.last_seq = b.get("last_seq", self.last_seq)
@@ -1016,7 +1049,7 @@ class TerminalUI:
     def set_session(self, idx):
         if any(s["index"] == idx for s in self.sessions):
             self.active_session = idx
-            self.unread[idx] = 0
+            self._local_read(idx)
             self.wipe_screen(self.fake_boot_lines())
 
     def switch_rel(self, delta):
@@ -1028,18 +1061,20 @@ class TerminalUI:
         except ValueError:
             p = 0
         self.active_session = idxs[(p + delta) % len(idxs)]
-        self.unread[self.active_session] = 0
+        self._local_read(self.active_session)
         self.wipe_screen(self.fake_boot_lines())
 
     # ---------- 后台轮询 ----------
     def poll_worker(self):
         while not self.stop_event.is_set():
             try:
-                r = self.http_get(f"/api/poll?after={self.last_seq}&after_amb={self.last_amb}", timeout=3)
+                read_idx = self.active_session if self.mode == "normal" else -1
+                r = self.http_get(f"/api/poll?after={self.last_seq}&after_amb={self.last_amb}&read_idx={read_idx}", timeout=3)
                 if r.get("ok"):
                     self.last_seq = r["last_seq"]
                     self.last_amb = r.get("last_amb", self.last_amb)
                     self.sessions = r.get("sessions", self.sessions)
+                    self.unread = {s["index"]: s.get("unread", 0) for s in self.sessions}
                     for a in r.get("ambient", []):
                         self.amb_history.append(a)
                     if len(self.amb_history) > 120:
@@ -1057,11 +1092,10 @@ class TerminalUI:
                                     out.extend(m.get("pre", []))
                                     out.extend(m.get("lines", []))
                                     out.extend(m.get("post", []))
-                                elif not m.get("is_self"):
-                                    si = m["session_index"]
-                                    self.unread[si] = self.unread.get(si, 0) + 1
                             if out:
                                 self.write_lines(out)
+                        elif self.mode == "picker":
+                            self.rebuild_picker_items(draw=True)
                         else:
                             self.hidden_count += len(r.get("messages", []))
             except Exception:

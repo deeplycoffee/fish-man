@@ -103,6 +103,8 @@ class BridgeState:
         self.friends = []
         self.login_info = {}
         self.last_uin = self._load_last_uin()
+        self.unread_counts = {}   # session_index -> 未读消息数
+        self.last_msgs = {}       # session_index -> 最近一条消息摘要
         self._last_autologin_push = ""
         self.ambient_running = False
         self.ambient_thread = None
@@ -212,6 +214,14 @@ class BridgeState:
             self.seq += 1
             item["seq"] = self.seq
             self.messages.append(item)
+            self.last_msgs[idx] = {
+                "sender": sender_name,
+                "text": str(text).replace("\n", " ")[:40],
+                "time": item["time"],
+                "ts": time.time(),
+            }
+            if not is_self:
+                self.unread_counts[idx] = self.unread_counts.get(idx, 0) + 1
             last_seq = self.seq
         return item, last_seq
 
@@ -259,14 +269,31 @@ class BridgeState:
     def clear(self):
         with self.lock:
             self.messages.clear()
+            self.unread_counts.clear()
             return self.seq
 
     def public_sessions(self):
         with self.lock:
-            return [
-                {"index": s["index"], "type": s["type"], "id": s["id"], "fake_path": s["fake_path"], "title": s.get("title", "")}
-                for s in self.sessions
-            ]
+            out = []
+            for s in self.sessions:
+                idx = s["index"]
+                lm = self.last_msgs.get(idx)
+                out.append({
+                    "index": idx, "type": s["type"], "id": s["id"],
+                    "fake_path": s["fake_path"], "title": s.get("title", ""),
+                    "unread": self.unread_counts.get(idx, 0),
+                    "last_msg": lm,
+                    "last_ts": lm["ts"] if lm else 0,
+                })
+            return out
+
+    def mark_session_read(self, session_index):
+        try:
+            idx = int(session_index)
+        except Exception:
+            return
+        with self.lock:
+            self.unread_counts[idx] = 0
 
     def extract_text(self, ev):
         msg = ev.get("message")
@@ -706,6 +733,9 @@ class BridgeState:
         msgs = data.get("messages") or []
         self_uin = str(self.login_info.get("user_id") or self.last_uin or "")
         out_lines = []
+        # 历史拉取同样用多颜色、多长度、多类型代码片段稀释，避免连续白字扎堆
+        out_lines.extend(self.engine.code_filler(1, 3))
+        chat_count = 0
         for m in msgs:
             if not isinstance(m, dict):
                 continue
@@ -727,9 +757,14 @@ class BridgeState:
                 "module": sender_name, "sender_name": sender_name,
                 "text": text, "is_self": is_self, "time": tstr,
             }
+            if chat_count > 0:
+                out_lines.extend(self.engine.code_filler(2, 4))
             out_lines.extend(self.engine.format_chat(item))
+            chat_count += 1
+        out_lines.extend(self.engine.code_filler(1, 2))
 
-        header = [{"kind": "dim", "text": f"---- history: {len(out_lines)} rows ----"}]
+        self.mark_session_read(session_index)
+        header = [{"kind": "dim", "text": f"---- recent history: {chat_count} records loaded ----"}]
         return {"ok": True, "count": len(msgs), "lines": header + out_lines}
 
     # ---------------- 本地演示模式（不连 QQ 也能测试界面和老板键） ----------------
@@ -896,6 +931,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/poll":
             after = int(qs.get("after", ["0"])[0])
             after_amb = int(qs.get("after_amb", ["0"])[0])
+            read_idx = int(qs.get("read_idx", ["-1"])[0])
+            if read_idx >= 0:
+                STATE.mark_session_read(read_idx)
             r = STATE.poll(after, after_amb)
             r["ok"] = True
             r["sessions"] = STATE.public_sessions()
@@ -951,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "invalid target id"}, 400)
                 return
             idx = STATE.ensure_session(stype, sid)
+            STATE.mark_session_read(idx)
             s = STATE.get_session(idx)
             pub = [x for x in STATE.public_sessions() if x["index"] == idx][0]
             self._send_json({
