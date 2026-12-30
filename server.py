@@ -69,6 +69,7 @@ def load_config():
     cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099/webui")
     cfg.setdefault("napcat_dir", r"C://NapCat//NodeShell//napcat")
     cfg.setdefault("napcat_bat", r"C://NapCat//start-napcat.bat")
+    cfg.setdefault("auto_login_on_start", True)
     cfg.setdefault("fake_log_min_sec", 4)
     cfg.setdefault("fake_log_max_sec", 9)
     cfg.setdefault("show_self_sent", True)
@@ -100,6 +101,8 @@ class BridgeState:
         self.groups = []
         self.friends = []
         self.login_info = {}
+        self.last_uin = self._load_last_uin()
+        self._last_autologin_push = ""
         self.ambient_running = False
         self.ambient_thread = None
 
@@ -317,6 +320,12 @@ class BridgeState:
     def handle_onebot_event(self, ev):
         if not isinstance(ev, dict):
             return
+        sid_ev = ev.get("self_id")
+        if sid_ev and str(sid_ev) != self.last_uin:
+            try:
+                self.remember_uin(str(sid_ev))
+            except Exception:
+                pass
         ptype = ev.get("post_type")
         if ptype not in ("message", "message_sent"):
             return
@@ -353,6 +362,123 @@ class BridgeState:
         sender = ev.get("sender", {}) or {}
         nickname = sender.get("card") or sender.get("nickname") or ""
         self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url)
+
+    # ---------- 上次账号记忆与免扫码快速登录 ----------
+    def _login_state_file(self):
+        return os.path.join(BASE_DIR, "login_state.json")
+
+    def _load_last_uin(self):
+        try:
+            p = self._login_state_file()
+            if os.path.exists(p):
+                d = json.load(open(p, "r", encoding="utf-8"))
+                return str(d.get("last_uin") or "")
+        except Exception:
+            pass
+        return ""
+
+    def remember_uin(self, uin):
+        uin = str(uin or "").strip()
+        if not uin or not uin.isdigit():
+            return
+        changed = (uin != self.last_uin)
+        self.last_uin = uin
+        if changed or not os.path.exists(self._login_state_file()):
+            try:
+                with open(self._login_state_file(), "w", encoding="utf-8") as f:
+                    json.dump({"last_uin": uin, "updated_at": time.time()}, f)
+            except Exception:
+                pass
+        # 同步到 NapCat 的自动登录账号设置（webui.json + 运行中的 WebUI 内存）
+        self.set_napcat_auto_login(uin)
+
+    def set_napcat_auto_login(self, uin):
+        uin = str(uin or "")
+        if not uin:
+            return
+        info = self.napcat_webui_info()
+        # 1) 写磁盘 webui.json（NapCat 下次冷启动读取）
+        wpath = os.path.join(self.cfg.get("napcat_dir", ""), "config", "webui.json")
+        try:
+            wcfg = json.load(open(wpath, "r", encoding="utf-8")) if os.path.exists(wpath) else {}
+            if wcfg.get("autoLoginAccount") != uin:
+                wcfg["autoLoginAccount"] = uin
+                with open(wpath, "w", encoding="utf-8") as f:
+                    json.dump(wcfg, f, ensure_ascii=False, indent=4)
+        except Exception:
+            pass
+        # 2) 若 WebUI 正在运行，调官方接口更新内存并持久化（节流，避免重复调用）
+        if info.get("reachable") and self._last_autologin_push != uin:
+            try:
+                rj = self.webui_api("/api/QQLogin/SetQuickLoginQQ", {"uin": uin})
+                if rj and rj.get("code") == 0:
+                    self._last_autologin_push = uin
+            except Exception:
+                pass
+
+    def check_qq_login_status(self):
+        j = self.webui_api("/api/QQLogin/CheckLoginStatus")
+        return (j or {}).get("data") or {}
+
+    def try_quick_login(self, uin=None, wait_sec=15):
+        """尝试免扫码快速登录上次账号；返回 dict 说明成功或失败原因。"""
+        running = self.ensure_napcat_running(15)
+        if not running:
+            return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
+                    "message": "NapCat 未能启动，请检查 C:////NapCat////NodeShell"}
+        target = str(uin or self.last_uin or "").strip()
+
+        # 已登录快速通道
+        try:
+            st = self.check_qq_login_status()
+            if st.get("isLogin"):
+                try:
+                    info_j = self.call_onebot("/get_login_info", {})
+                    cur_uin = str((info_j.get("data") or {}).get("user_id") or target)
+                except Exception:
+                    cur_uin = target
+                if cur_uin:
+                    self.remember_uin(cur_uin)
+                try:
+                    info, groups, friends = self.sync_directory()
+                    return {"ok": True, "logged_in": True, "already": True, "method": "already",
+                            "group_count": len(groups), "friend_count": len(friends),
+                            "nickname": info.get("nickname", "")}
+                except Exception:
+                    return {"ok": True, "logged_in": True, "already": True, "method": "already"}
+        except Exception:
+            pass
+
+        if not target:
+            return {"ok": False, "logged_in": False, "reason": "no_saved_account",
+                    "message": "还没有保存过登录账号，请扫码一次（之后会记住并自动登录）"}
+
+        self.set_napcat_auto_login(target)
+        try:
+            rj = self.webui_api("/api/QQLogin/SetQuickLogin", {"uin": target})
+            if not rj or rj.get("code") != 0:
+                msg = (rj or {}).get("message") or "快速登录失败"
+                return {"ok": False, "logged_in": False, "reason": "quick_login_rejected",
+                        "message": f"上次账号 {target[:3]}**** 免扫码登录失败（{msg}），请扫码"}
+        except Exception as e:
+            return {"ok": False, "logged_in": False, "reason": "quick_login_error",
+                    "message": f"调用快速登录接口异常：{e}"}
+
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            time.sleep(0.6)
+            try:
+                st = self.check_qq_login_status()
+                if st.get("isLogin"):
+                    info, groups, friends = self.sync_directory()
+                    self.remember_uin(str(info.get("user_id") or target))
+                    return {"ok": True, "logged_in": True, "method": "quick_login",
+                            "nickname": info.get("nickname", ""),
+                            "group_count": len(groups), "friend_count": len(friends)}
+            except Exception:
+                pass
+        return {"ok": False, "logged_in": False, "reason": "quick_login_timeout",
+                "message": "免扫码登录超时（登录态可能已过期），请扫码"}
 
     def _tcp_open(self, host, port, timeout=1.2):
         try:
@@ -758,6 +884,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/login":
             action = body.get("action", "login")
+            if action == "auto_login":
+                res = STATE.try_quick_login(uin=body.get("uin"), wait_sec=int(body.get("wait_sec", 15)))
+                self._send_json(res)
+                return
             if action == "open_webui":
                 running = STATE.ensure_napcat_running(15)
                 url = STATE.napcat_webui_info()["url"] if running else STATE.cfg.get("napcat_webui_url", "http://127.0.0.1:6099/webui")
@@ -792,6 +922,7 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                 self._send_json({"ok": True, "running": running, "logged_in": logged, "phase": phase,
+                                 "has_last_account": bool(STATE.last_uin),
                                  "has_qrcode": bool(STATE.qr_image_path()), "webui_url": STATE.napcat_webui_info()["url"]})
                 return
             if action == "ensure_qr":
@@ -830,6 +961,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 info, groups, friends = STATE.sync_directory()
                 uin = str(info.get("user_id", ""))
+                if uin:
+                    STATE.remember_uin(uin)
                 masked = uin[:3] + "****" + uin[-3:] if len(uin) >= 7 else uin
                 self._send_json({
                     "ok": True, "logged_in": True,
@@ -961,6 +1094,16 @@ def main():
 
     if cfg.get("fake_log_enabled", False):
         STATE.start_ambient_worker()
+    if cfg.get("auto_login_on_start", True) and STATE.last_uin:
+        def _boot_auto_login():
+            try:
+                time.sleep(1.5)
+                r = STATE.try_quick_login(wait_sec=12)
+                if r.get("logged_in"):
+                    print("[fish-man] 已免扫码自动恢复上次 QQ 登录并同步通讯录。")
+            except Exception:
+                pass
+        threading.Thread(target=_boot_auto_login, daemon=True).start()
     server = QuietThreadingHTTPServer(
         (cfg["listen_host"], int(cfg["listen_port"])), Handler
     )

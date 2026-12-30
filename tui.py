@@ -140,6 +140,8 @@ class TerminalUI:
         self.qr_fetched_at = 0.0
         self.qr_status_text = "正在初始化二维码..."
         self.qr_refresh_requested = False
+        self.qr_try_auto = False
+        self.auto_login_tried = False
         self.cwd = os.getcwd().replace("/", "\\")
         self.unlock_code = "moyu"
         self.page_title = "pytest - test session"
@@ -385,8 +387,9 @@ class TerminalUI:
         self.close_picker()
 
     # ---------- 终端内嵌二维码登录 ----------
-    def enter_qr_mode(self):
+    def enter_qr_mode(self, try_auto=True):
         self.mode = "qr"
+        self.qr_try_auto = try_auto
         self.qr_refresh_requested = True
         self.qr_fetched_at = 0.0
         self.qr_status_text = "正在连接本地后端，准备生成二维码（首次启动 NapCat 约需 5~10 秒）..."
@@ -469,6 +472,26 @@ class TerminalUI:
         with self.lock:
             self.exit_qr_mode(lines)
 
+    def startup_auto_login_worker(self):
+        """TUI 启动后自动静默尝试恢复上次登录（若后端已自动恢复则秒过）。"""
+        if self.auto_login_tried:
+            return
+        self.auto_login_tried = True
+        try:
+            ar = self.http_post("/api/login", {"action": "auto_login", "wait_sec": 12}, timeout=30)
+            if ar.get("logged_in"):
+                b = self.http_get("/api/bootstrap", timeout=8)
+                with self.lock:
+                    self.sessions = b.get("sessions", self.sessions)
+                    self.last_seq = b.get("last_seq", self.last_seq)
+                    if self.active_session < 0 and self.sessions:
+                        self.active_session = self.sessions[0]["index"]
+                    if self.mode == "normal":
+                        tag = "已恢复在线状态" if ar.get("method") == "already" else "已免扫码自动登录上次账号"
+                        self.write_lines([{"kind": "green", "text": f"[login] {tag}（{ar.get('nickname', '')}），已同步 {ar.get('group_count', len(self.sessions))} 个会话。按 Tab 选群聊/私聊直接发消息。"}])
+        except Exception:
+            pass
+
     def qr_worker(self):
         last_status_check = 0.0
         last_draw = 0.0
@@ -484,6 +507,27 @@ class TerminalUI:
                         do_refresh = True
                         self.qr_refresh_requested = False
                 if do_refresh:
+                    auto_fail_msg = ""
+                    try_auto_now = False
+                    with self.lock:
+                        if self.qr_try_auto:
+                            try_auto_now = True
+                            self.qr_try_auto = False
+                    if try_auto_now:
+                        with self.lock:
+                            self.qr_status_text = "正在尝试免扫码恢复上次登录过的账号（若凭证有效将直接进入，无需扫码）..."
+                            self.draw_qr_screen()
+                        try:
+                            ar = self.http_post("/api/login", {"action": "auto_login", "wait_sec": 14}, timeout=40)
+                            if ar.get("logged_in") or ar.get("ok"):
+                                self._finish_qr_login()
+                                continue
+                            auto_fail_msg = ar.get("message", "")
+                        except Exception as e:
+                            auto_fail_msg = str(e)
+                        with self.lock:
+                            if self.mode != "qr":
+                                continue
                     with self.lock:
                         self.qr_status_text = "正在刷新全新二维码..."
                     kind, payload = self._load_qr_matrix()
@@ -494,7 +538,8 @@ class TerminalUI:
                         if self.mode == "qr":
                             self.qr_lines, self.qr_qwidth = payload
                             self.qr_fetched_at = time.time()
-                            self.qr_status_text = "二维码已就绪，请用手机 QQ 扫码并在手机上确认"
+                            hint = (f"免扫码未成功，已切换扫码（{auto_fail_msg[:26]}...） " if auto_fail_msg else "")
+                            self.qr_status_text = f"{hint}二维码已就绪，请用手机 QQ 扫码并在手机上确认"
                             self.draw_qr_screen()
                     last_status_check = time.time()
                     continue
@@ -593,6 +638,8 @@ class TerminalUI:
         self.qr_fetched_at = 0.0
         self.qr_status_text = "正在初始化二维码..."
         self.qr_refresh_requested = False
+        self.qr_try_auto = False
+        self.auto_login_tried = False
         self.wipe_screen(self.fake_boot_lines())
 
     def enter_tail(self):
@@ -705,8 +752,9 @@ class TerminalUI:
                 pass
             return
         if cmd == "/qr":
+            force_qr = len(parts) >= 2 and parts[1].lower() in ("force", "qr", "code", "scan")
             with self.lock:
-                self.enter_qr_mode()
+                self.enter_qr_mode(try_auto=not force_qr)
             return
         if cmd == "/auto":
             cur = getattr(self, "auto_bg", False)
@@ -927,6 +975,7 @@ class TerminalUI:
                     self.exit_qr_mode()
                     return
                 if ch in ("r", "R", "\r", " "):
+                    self.qr_try_auto = False
                     self.qr_refresh_requested = True
                     self.qr_status_text = "手动刷新中..."
                     self.draw_qr_screen()
@@ -1054,6 +1103,7 @@ class TerminalUI:
         threading.Thread(target=self.poll_worker, daemon=True).start()
         threading.Thread(target=self.tail_worker, daemon=True).start()
         threading.Thread(target=self.qr_worker, daemon=True).start()
+        threading.Thread(target=self.startup_auto_login_worker, daemon=True).start()
         t = threading.Thread(target=self.key_worker, daemon=True)
         t.start()
 

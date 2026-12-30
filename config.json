@@ -16,5 +16,6 @@
   "context_lines": true,
   "napcat_dir": "C:/NapCat/NodeShell/napcat",
   "napcat_bat": "C:/NapCat/start-napcat.bat",
-  "napcat_webui_url": "http://127.0.0.1:6099/webui"
+  "napcat_webui_url": "http://127.0.0.1:6099/webui",
+  "auto_login_on_start": true
 }
