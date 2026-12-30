@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+"""fish-man 离线核心单元测试（纯标准库 unittest，零外部依赖，不访问网络）。"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import server
+import scenarios
+import tui
+from emojis import merge_surrogates, qq_face_emoji, resolve_face_token
+from history_store import HistoryStore
+
+
+def make_cfg(db_path, **over):
+    cfg = {
+        "listen_host": "127.0.0.1", "listen_port": 18765,
+        "onebot_http_url": "http://127.0.0.1:13000", "onebot_access_token": "",
+        "scenario": "log", "fake_cwd": "D:\\test", "page_title": "pytest",
+        "boss_unlock_code": "moyu", "protected_groups": [], "history_db": db_path,
+        "fake_log_enabled": False, "context_lines": True, "napcat_webui_url": "http://127.0.0.1:16099/webui",
+        "napcat_dir": r"C:\NapCat\NodeShell\napcat", "auto_login_on_start": False,
+        "fake_log_min_sec": 4, "fake_log_max_sec": 9, "show_self_sent": True,
+        "max_messages": 400, "module_aliases": {}, "sessions": [],
+    }
+    cfg.update(over)
+    return cfg
+
+
+class IsolatedBridge(server.BridgeState):
+    def __init__(self, state_dir, **over):
+        self._state_dir = state_dir
+        super().__init__(make_cfg(os.path.join(state_dir, "history.db"), **over))
+
+    def _session_state_path(self):
+        return os.path.join(self._state_dir, "session_state.json")
+
+    def _login_state_file(self):
+        return os.path.join(self._state_dir, "login_state.json")
+
+    def _load_last_uin(self):
+        return ""
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_clean_cq_text(self):
+        self.assertEqual(
+            server.clean_cq_text("[CQ:face,id=285][CQ:reply,id=123] &#91;1&#93; &amp; ok"),
+            "🐟 [1] & ok",
+        )
+        self.assertEqual(server.clean_cq_text("[CQ:face,id=99999]"), "[表情99999]")
+
+    def test_extract_text_robust(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        try:
+            t1, _ = b.extract_text({"message": [
+                {"type": "face", "data": {"id": "182"}},
+                {"type": "mface", "data": {"summary": "无语"}},
+                {"type": "text", "data": {"text": "hi"}},
+            ]})
+            self.assertIn("😂", t1)
+            self.assertIn("[无语]", t1)
+            self.assertIn("hi", t1)
+            # data 为字符串或 seg 非字典也不抛异常
+            t2, _ = b.extract_text({"message": ["badseg", {"type": "image", "data": "rawstr"}]})
+            self.assertIn("[图片]", t2)
+        finally:
+            b.hist_store.close()
+
+    def test_surrogate_merge_and_key_event(self):
+        raw = "a" + chr(0xD83D) + chr(0xDE02) + chr(0xD83D)
+        self.assertEqual(merge_surrogates(raw), "a😂")
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        seq = iter([chr(0xD83D), chr(0xDE02)])
+        orig = tui.msvcrt.getwch
+        tui.msvcrt.getwch = lambda: next(seq)
+        try:
+            tok = ui._read_key_event()
+        finally:
+            tui.msvcrt.getwch = orig
+        self.assertEqual(tok, "😂")
+
+    def test_format_chat_all_plain(self):
+        e = scenarios.ScenarioEngine("log")
+        for sc in scenarios.SCENARIOS:
+            e.set_scenario(sc)
+            out = e.format_chat({"sender_name": "阿伟", "text": "测试🎉", "is_self": False, "time": "12:00:00", "ts_epoch": time.time()})
+            self.assertTrue(all(l["kind"] == "plain" for l in out), sc)
+            self.assertIn("测试🎉", "".join(l["text"] for l in out))
+            self.assertIn("阿伟", "".join(l["text"] for l in out))
+
+    def test_log_weights_and_no_code(self):
+        e = scenarios.ScenarioEngine("log")
+        kinds = {}
+        total = 0
+        allowed = {"plain", "dim", "green", "yellow", "red"}
+        for _ in range(3000):
+            for ln in e.log_block():
+                kinds[ln["kind"]] = kinds.get(ln["kind"], 0) + 1
+                total += 1
+                self.assertIn(ln["kind"], allowed)
+                self.assertNotRegex(ln["text"], r"\bdef\s+\w+\(|export interface|\bfunc\s+\w+\(")
+        self.assertGreater((kinds.get("plain", 0) + kinds.get("dim", 0)) / total, 0.7)
+        self.assertLess(kinds.get("red", 0) / total, 0.08)
+
+    def test_log_base_ts_alignment(self):
+        e = scenarios.ScenarioEngine("log")
+        base = 1798615264  # 某个历史时间，远离当前时间
+        base_hms = time.strftime("%H:%M:%S", time.localtime(base))
+        for _ in range(120):
+            for ln in e.code_filler(2, 4, base_ts=base):
+                # 日志中若包含时间戳，必须与 base 同一天同一时段（允许跨秒 ±3 秒）
+                for tok in ln["text"].split():
+                    if len(tok) == 8 and tok[2] == ":" and tok[5] == ":":
+                        h1 = time.strptime(base_hms, "%H:%M:%S")
+                        h2 = time.strptime(tok, "%H:%M:%S")
+                        diff = abs(h1.tm_hour * 3600 + h1.tm_min * 60 + h1.tm_sec - (h2.tm_hour * 3600 + h2.tm_min * 60 + h2.tm_sec))
+                        self.assertLessEqual(diff, 5, ln["text"])
+
+    def test_history_archive_merges_and_survives_remote_failure(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        try:
+            idx = b.ensure_session("group", 12345)
+            fake_remote = {"data": {"messages": [
+                {"message_id": 101, "time": 1000, "user_id": 555, "sender": {"nickname": "张三"},
+                 "message": [{"type": "face", "data": {"id": "182"}}]},
+                {"message_id": 102, "time": 1002, "user_id": 556, "sender": {"nickname": "李四"},
+                 "raw_message": "[CQ:reply,id=9]", "message": [{"type": "reply", "data": {"id": 9}}]},
+                {"message_id": 103, "time": 1004, "user_id": 555, "sender": {"nickname": "张三"},
+                 "message": [{"type": "text", "data": {"text": "真实历史内容"}}]},
+            ]}}
+            b.call_onebot = lambda ep, p, timeout=6: fake_remote
+            h1 = b.get_history(idx, 15)
+            self.assertEqual(h1["count"], 2)
+            joined = "".join(l["text"] for l in h1["lines"])
+            self.assertIn("真实历史内容", joined)
+            # 历史日志时间戳应与历史消息时间（1970-01-01 附近 ts=1004）一致，而不是当前时间
+            self.assertIn(time.strftime("%H:%M:%S", time.localtime(1004)), joined)
+
+            # 之后 NapCat 远端彻底失败，本地 SQLite 存档仍能吐出刚才的历史！
+            def fail_remote(ep, p, timeout=6):
+                raise RuntimeError("remote offline")
+            b.call_onebot = fail_remote
+            h2 = b.get_history(idx, 15)
+            self.assertIn("真实历史内容", "".join(l["text"] for l in h2["lines"]))
+        finally:
+            b.hist_store.close()
+
+    def test_wrap_long_message_no_loss(self):
+        long_s = "测试中文与😂emoji" * 40
+        chunks = tui.wrap_w(long_s, 50)
+        self.assertTrue(all(tui.text_w(c) <= 50 for c in chunks))
+        rebuilt = "".join(chunks).replace("    ", "")
+        self.assertEqual(rebuilt, long_s)
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.cols = 40
+        captured = []
+        orig_write = sys.stdout.write
+        sys.stdout.write = lambda s: captured.append(s) or len(s)
+        try:
+            ui.write_lines([{"kind": "plain", "text": long_s}])
+        finally:
+            sys.stdout.write = orig_write
+        all_out = "".join(captured).replace("\x1b[0m", "").replace("\x1b[0m", "")
+        # 去掉 ANSI 序列、缩进和绘制指令后应包含完整原文
+        import re as _re
+        plain_out = _re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", all_out).replace("\r", "").replace("\n", "").replace("    ", "")
+        self.assertIn(long_s, plain_out)
+
+    def test_picker_pin_and_activity_order(self):
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.sessions = [
+            {"index": 0, "type": "group", "id": 1, "title": "老但置顶", "unread": 0, "pinned": True, "last_ts": 100, "last_msg": None},
+            {"index": 1, "type": "group", "id": 2, "title": "最新活跃", "unread": 0, "pinned": False, "last_ts": 300, "last_msg": None},
+            {"index": 2, "type": "group", "id": 3, "title": "次活跃", "unread": 5, "pinned": False, "last_ts": 200, "last_msg": None},
+        ]
+        ui.mode = "picker"
+        ui.rebuild_picker_items(draw=False)
+        self.assertEqual([it["label"] for it in ui.picker_items], ["老但置顶", "最新活跃", "次活跃"])
+
+    def test_recall_and_archive_delete(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        calls = []
+
+        def fake_ob(ep, payload, timeout=6):
+            calls.append((ep, payload))
+            if ep in ("/send_group_msg", "/send_private_msg"):
+                return {"retcode": 0, "data": {"message_id": 778899}}
+            return {"retcode": 0, "data": {}}
+
+        b.call_onebot = fake_ob
+        try:
+            idx = b.ensure_session("group", 999)
+            b.send_message("group", 999, "撤回我试试")
+            self.assertIn("撤回我试试", [r["text"] for r in b.hist_store.query("group", 999, 10)])
+            r = b.recall_last(idx)
+            self.assertTrue(r["ok"], r)
+            del_calls = [c for c in calls if c[0] == "/delete_msg"]
+            self.assertEqual(len(del_calls), 1)
+            self.assertEqual(del_calls[0][1]["message_id"], 778899)
+            self.assertNotIn("撤回我试试", [x["text"] for x in b.hist_store.query("group", 999, 10)])
+
+            # 重启场景：内存 last_self_msg 清空后仍能从本地存档找到 message_id 撤回
+            b.last_self_msg.clear()
+            b.send_message("group", 999, "第二条")
+            r2 = b.recall_last(idx)
+            self.assertTrue(r2["ok"])
+        finally:
+            b.hist_store.close()
+
+    def test_protected_group_and_tui_confirm(self):
+        b = IsolatedBridge(self.tmpdir.name, protected_groups=[12345, "老板在的群"])
+        try:
+            self.assertTrue(b.is_group_protected("group", 12345))
+            self.assertFalse(b.is_group_protected("group", 54321))
+            self.assertFalse(b.is_group_protected("private", 12345))
+        finally:
+            b.hist_store.close()
+
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.active_session = 0
+        posts = []
+
+        def fake_http_post(path, body, timeout=8):
+            posts.append(body)
+            if not body.get("confirm"):
+                return {"ok": False, "need_confirm": True, "error": "保护群"}
+            return {"ok": True}
+
+        ui.http_post = fake_http_post
+        orig_out = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            ui.send_text("你好群")
+            self.assertIsNotNone(ui.pending_confirm)
+            ui.handle_normal_input("")  # 直接空回车确认
+            self.assertIsNone(ui.pending_confirm)
+        finally:
+            sys.stdout = orig_out
+        self.assertTrue(posts[-1].get("confirm"))
+        self.assertEqual(len(posts), 2)
+
+    def test_persist_sessions_never_writes_config_json(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        try:
+            idx = b.ensure_session("group", 112233)
+            b.persist_sessions()
+            self.assertTrue(os.path.exists(b._session_state_path()))
+            with open(b._session_state_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertIn({"type": "group", "id": 112233}, data["sessions"])
+        finally:
+            b.hist_store.close()
+
+    def test_config_local_override(self):
+        d = self.tmpdir.name
+        c1 = os.path.join(d, "config.json")
+        c2 = os.path.join(d, "config.local.json")
+        with open(c1, "w", encoding="utf-8") as f:
+            json.dump({"boss_unlock_code": "old", "scenario": "sql"}, f)
+        with open(c2, "w", encoding="utf-8") as f:
+            json.dump({"boss_unlock_code": "newsecret", "protected_groups": ["111"]}, f)
+        orig1, orig2 = server.CONFIG_PATH, server.LOCAL_CONFIG_PATH
+        server.CONFIG_PATH, server.LOCAL_CONFIG_PATH = c1, c2
+        try:
+            cfg = server.load_config()
+            self.assertEqual(cfg["boss_unlock_code"], "newsecret")
+            self.assertEqual(cfg["protected_groups"], ["111"])
+            self.assertEqual(cfg["scenario"], "sql")
+        finally:
+            server.CONFIG_PATH, server.LOCAL_CONFIG_PATH = orig1, orig2
+
+
+if __name__ == "__main__":
+    unittest.main()

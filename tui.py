@@ -76,6 +76,9 @@ FAKE_HELP = [
     "  /back [条数] 回看当前会话最近消息；/demo 本地试玩；/auto 开关空闲背景流（默认关，平时不自动刷屏）",
     "  /emoji       emoji 速查表（输入框直接打字/粘贴 emoji 也能发）",
     "  /face 名称 [附言]  发 QQ 原生小黄脸（如 /face 摸鱼、/face 笑哭 哈哈、/face 285）",
+    "  /scene log   默认场景：聊天行用与周围日志完全一致的日志模板；/recall 撤回本工具刚发的上一条消息",
+    "  /search 关键词  搜索本地 SQLite 历史存档；/pin [关键词] 置顶/取消置顶会话；/status 查看运行健康状态",
+    "  保护群发送会要求再按一次空回车确认（防止误发大群），15 秒内有效。",
 ]
 
 
@@ -87,6 +90,28 @@ def char_w(ch):
     if ch in ("\u200d", "\ufe0f") or unicodedata.combining(ch):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def wrap_w(s, max_w):
+    """按终端显示宽度把长字符串切成多段（适配宽字符 emoji），保证每段宽度 <= max_w。"""
+    s = str(s or "")
+    if text_w(s) <= max_w:
+        return [s]
+    out, buf, w = [], [], 0
+    for ch in s:
+        cw = char_w(ch)
+        if w + cw > max_w and buf:
+            out.append("".join(buf))
+            buf, w = ["    "], 4  # 续行缩进 4 格，像日志换行
+            if w + cw > max_w:
+                out.append(ch)
+                buf, w = [], 0
+                continue
+        buf.append(ch)
+        w += cw
+    if buf:
+        out.append("".join(buf))
+    return out or [""]
 
 
 def text_w(s):
@@ -250,6 +275,7 @@ class TerminalUI:
         with self.lock:
             top = self.region_top()
             cols = self.cols
+            max_w = max(10, cols - 2)
             out = [f"\x1b[{top};1H"]
             for item in lines:
                 if isinstance(item, str):
@@ -257,9 +283,10 @@ class TerminalUI:
                 else:
                     kind, txt = item.get("kind", "plain"), item.get("text", "")
                 txt = txt.replace("\n", " ").replace("\r", "")
-                txt = clip_w(txt, max(10, cols - 2))
                 color = ANSI.get(kind, ANSI["plain"])
-                out.append("\n\r" + color + txt + RESET)
+                # 超长消息按显示宽度自动折行续写，绝不直接截断丢内容
+                for chunk in wrap_w(txt, max_w):
+                    out.append("\n\r" + color + chunk + RESET)
             sys.stdout.write("".join(out))
             self.draw_bottom(force=False)
 
@@ -359,21 +386,28 @@ class TerminalUI:
             seen_keys.add(key)
             lm = s.get("last_msg") or {}
             preview = f"{lm.get('sender', '')}:{lm.get('text', '')}" if lm else ""
+            lts = s.get("last_ts", 0) or 0
+            if lts:
+                lt = time.localtime(lts)
+                tstr = time.strftime("%H:%M", lt) if time.strftime("%Y-%m-%d", lt) == time.strftime("%Y-%m-%d") else time.strftime("%m-%d", lt)
+            else:
+                tstr = ""
             items.append({
                 "kind": s["type"], "label": title, "sub": "已添加",
                 "index": s["index"], "unread": s.get("unread", self.unread.get(s["index"], 0)),
-                "preview": preview, "last_ts": s.get("last_ts", 0) or 0,
+                "pinned": bool(s.get("pinned")), "time_str": tstr,
+                "preview": preview, "last_ts": lts,
                 "id": s.get("id"), "fake": s.get("fake_path", ""),
             })
         for g in getattr(self, "picker_groups", []):
             if ("group", g["id"]) not in seen_keys:
-                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0})
+                items.append({"kind": "group", "label": g["name"], "sub": f"{g.get('count', 0)}人", "id": g["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
         for u in getattr(self, "picker_friends", []):
             if ("private", u["id"]) not in seen_keys:
-                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0})
+                items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0, "pinned": False, "time_str": ""})
 
-        # 按活跃顺序：最后一条消息时间最新（最近活跃）的排最前，时间相同未读多的在前
-        items.sort(key=lambda it: (-(it.get("last_ts") or 0), -(it.get("unread") or 0)))
+        # 置顶在最前；其余按最近活跃时间（最后一条消息时间）倒序排列
+        items.sort(key=lambda it: (0 if it.get("pinned") else 1, -(it.get("last_ts") or 0), -(it.get("unread") or 0)))
         filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower()) or (kw in str(it.get("preview", "")).lower())]
         self.picker_items = filtered[:200]
         self._picker_last_filter = self.picker_filter
@@ -406,7 +440,7 @@ class TerminalUI:
 
             # 第 2 行：筛选条件与统计
             unread_total = sum(1 for it in self.picker_items if it.get("unread"))
-            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（按活跃排序）", max_w)
+            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（置顶在前，其余按活跃排序）", max_w)
             out.append("\x1b[2;1H\x1b[90m" + stat + RESET + "\x1b[K")
 
             # 列表区：第 3 行到倒数第 2 行
@@ -426,10 +460,12 @@ class TerminalUI:
                     r = 3 + i
                     tag = "群" if it["kind"] == "group" else ("私" if it["kind"] == "private" else "演")
                     has_unread = bool(it.get("unread"))
+                    pin_tag = "[置顶]" if it.get("pinned") else ""
                     ur = f" [未读{it['unread']}]" if has_unread else ""
                     cur = " <当前>" if it.get("index") == self.active_session else ""
-                    pv = f"  {it['preview']}" if has_unread and it.get("preview") else ""
-                    line = f"[{tag}] {it['label']}{ur}{cur}{pv}"
+                    tstr = f"  {it['time_str']}" if it.get("time_str") else ""
+                    pv = f" {it['preview']}" if has_unread and it.get("preview") else ""
+                    line = f"[{tag}] {it['label']}{pin_tag}{ur}{cur}{tstr}{pv}"
                     row_color = "\x1b[93m" if has_unread else "\x1b[0m"
                     if real_i == self.picker_sel:
                         bar = "> " + line
@@ -866,7 +902,15 @@ class TerminalUI:
                 self.draw_bottom()
 
     def handle_normal_input(self, raw):
-        s = merge_surrogates(raw).strip()
+        s = merge_surrogates(raw or "").strip()
+        pc = getattr(self, "pending_confirm", None)
+        if pc:
+            self.pending_confirm = None
+            if (not s or s.lower() == "/yes") and time.time() - pc.get("ts", 0) < 15:
+                self._post_send(pc["payload"], confirm=True)
+            else:
+                self.write_lines([{"kind": "dim", "text": "[runner] 已取消保护群发送"}], force=True)
+            return
         if not s:
             return
         if not s.startswith("/"):
@@ -981,6 +1025,69 @@ class TerminalUI:
             except Exception:
                 pass
             return
+        if cmd == "/recall":
+            if self.active_session < 0:
+                self.write_lines([{"kind": "yellow", "text": "[runner] 请先选择会话再撤回"}], force=True)
+                return
+            try:
+                r = self.http_post("/api/recall", {"session_index": self.active_session}, timeout=12)
+                if r.get("ok"):
+                    self.write_lines([{"kind": "dim", "text": "[runner] 已请求撤回最近一条由本工具发出的消息（本地存档已同步移除）"}], force=True)
+                else:
+                    self.write_lines([{"kind": "yellow", "text": f"[runner] {r.get('error', '撤回失败')}"}], force=True)
+            except Exception as e:
+                self.write_lines([{"kind": "red", "text": f"[runner] 撤回请求失败：{e}"}], force=True)
+            return
+        if cmd == "/pin":
+            try:
+                idx = self.active_session
+                if len(parts) >= 2:
+                    tok = parts[1]
+                    if tok.isdigit() and len(tok) > 3:
+                        r0 = self.http_post("/api/session", {"type": "group", "id": int(tok)}, timeout=5)
+                        idx = r0["session_index"]
+                    else:
+                        r0 = self.http_post("/api/session/keyword", {"type": "group", "keyword": tok}, timeout=5)
+                        idx = r0["session_index"]
+                if idx is None or idx < 0:
+                    self.write_lines([{"kind": "yellow", "text": "[runner] 用法：/pin 置顶当前群，或 /pin 群名关键词 置顶指定群"}], force=True)
+                    return
+                r = self.http_post("/api/pin", {"session_index": idx}, timeout=5)
+                self.sessions = r.get("sessions", self.sessions)
+                state_txt = "已置顶" if r.get("pinned") else "已取消置顶"
+                self.write_lines([{"kind": "dim", "text": f"[runner] {state_txt}（下次按 Tab 时置顶项排在最前）"}], force=True)
+                with self.lock:
+                    if self.mode == "picker":
+                        self.rebuild_picker_items(draw=True)
+            except Exception as e:
+                self.write_lines([{"kind": "yellow", "text": f"[runner] 置顶失败：{str(e)[:50]}"}], force=True)
+            return
+        if cmd == "/search":
+            kw = s[len(parts[0]):].strip()
+            if not kw:
+                self.write_lines([{"kind": "dim", "text": "[runner] 用法：/search 关键词 （在本地历史存档中搜索）"}], force=True)
+                return
+            try:
+                r = self.http_post("/api/search", {"keyword": kw, "limit": 15}, timeout=10)
+                self.write_lines(r.get("lines") or [{"kind": "dim", "text": "[cache] 没有匹配的历史存档"}], force=True)
+            except Exception as e:
+                self.write_lines([{"kind": "red", "text": f"[runner] 搜索失败：{e}"}], force=True)
+            return
+        if cmd == "/status":
+            try:
+                st = self.http_get("/api/status", timeout=6)
+                ago = f"{st['last_event_ago_sec']}s 前" if st.get("last_event_ago_sec") is not None else "暂无"
+                prot = st.get("protected_groups") or []
+                lines = [
+                    {"kind": "dim", "text": f"[status] build={st.get('build_id')} uptime={st.get('uptime_sec')}s scenario={st.get('scenario')}"},
+                    {"kind": "plain", "text": f"  NapCat 进程/WebUI: {'正常' if st.get('webui_ok') else '未连通'} | OneBot HTTP 3000: {'正常' if st.get('onebot_http_ok') else '未连通'} | QQ 登录: {st.get('nickname') or '未登录'} ({st.get('uin_masked') or '-'})"},
+                    {"kind": "plain", "text": f"  通讯录: {st.get('group_count')} 群 / {st.get('friend_count')} 好友 | 活跃会话: {st.get('sessions_count')} | 最近事件: {ago}"},
+                    {"kind": "plain", "text": f"  本地历史存档: {st.get('archive_rows')} 条 | 保护群规则: {len(prot)} 条{' (' + ', '.join(str(x) for x in prot[:5]) + ')' if prot else '（config.local.json 中配置 protected_groups）'}"},
+                ]
+                self.write_lines(lines, force=True)
+            except Exception as e:
+                self.write_lines([{"kind": "red", "text": f"[status] 获取状态失败：{e}"}], force=True)
+            return
         if cmd in ("/g", "/p") and len(parts) >= 2 and not parts[1].isdigit():
             stype = "group" if cmd == "/g" else "private"
             kw = parts[1]
@@ -1070,21 +1177,27 @@ class TerminalUI:
 
     def send_text(self, text):
         if self.active_session < 0:
-            self.write_lines([{"kind": "yellow", "text": "[runner] 请先 /g 群号 消息 或 /p QQ号 消息 发送，或先跑 /demo 本地试玩"}], force=True)
+            self.write_lines([{"kind": "yellow", "text": "[runner] 请先按 Tab 选群或用 /g /p 切换目标，或先跑 /demo 本地试玩"}], force=True)
             return
-        try:
-            self.http_post("/api/send", {"session_index": self.active_session, "text": text}, timeout=10)
-        except Exception:
-            self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
+        self._post_send({"session_index": self.active_session, "text": text})
 
     def send_faces(self, face_ids, caption=""):
         if self.active_session < 0:
             self.write_lines([{"kind": "yellow", "text": "[runner] 请先按 Tab 选群，或用 /g /p 切换目标后再发表情"}], force=True)
             return
+        self._post_send({"session_index": self.active_session, "text": caption, "faces": face_ids})
+
+    def _post_send(self, payload, confirm=False):
+        body = dict(payload)
+        if confirm:
+            body["confirm"] = True
         try:
-            r = self.http_post("/api/send", {"session_index": self.active_session, "text": caption, "faces": face_ids}, timeout=10)
-            if r.get("ok") is False:
-                self.write_lines([{"kind": "red", "text": f"[delivery error] 表情发送失败：{r.get('error', '')}"}], force=True)
+            r = self.http_post("/api/send", body, timeout=12)
+            if r.get("need_confirm"):
+                self.pending_confirm = {"payload": payload, "ts": time.time()}
+                self.write_lines([{"kind": "yellow", "text": f"[保护确认] {r.get('error', '该群在保护名单中')}。确认请直接按一次空回车（或输 /yes），输入其它内容取消。"}], force=True)
+            elif r.get("ok") is False:
+                self.write_lines([{"kind": "red", "text": f"[delivery error] 发送失败：{r.get('error', '')}"}], force=True)
         except Exception:
             self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
 
@@ -1379,8 +1492,8 @@ class TerminalUI:
 
         # ================= 锁外执行网络动作 =================
         try:
-            if action == "normal_input" and arg and arg.strip():
-                self.handle_normal_input(arg)
+            if action == "normal_input":
+                self.handle_normal_input(arg or "")
             elif action == "scene":
                 self.cycle_scene()
             elif action == "clear_remote":
@@ -1474,25 +1587,76 @@ class TerminalUI:
                 sys.stdout.flush()
 
 
+def compute_build_id():
+    import hashlib
+    h = hashlib.sha256()
+    for fn in ("server.py", "scenarios.py", "emojis.py", "history_store.py"):
+        try:
+            with open(os.path.join(BASE_DIR, fn), "rb") as f:
+                h.update(f.read())
+        except Exception:
+            pass
+    return h.hexdigest()[:12]
+
+
 def main():
     base_url = "http://127.0.0.1:8765"
-    if not ensure_backend(base_url):
+    force_restart = "--restart" in sys.argv[1:]
+    if not ensure_backend(base_url, force_restart=force_restart):
         print("启动本地桥接服务失败，请先运行 python server.py")
         return
     TerminalUI(base_url).run()
 
 
-def ensure_backend(base_url):
-    def ok():
+def ensure_backend(base_url, force_restart=False):
+    want_build = compute_build_id()
+
+    def health():
         try:
             with LOCAL_OPENER.open(base_url + "/api/health", timeout=1.5) as r:
-                return json.loads(r.read().decode("utf-8")).get("ok", False)
+                j = json.loads(r.read().decode("utf-8"))
+                return j if j.get("ok") else None
         except Exception:
-            return False
-    if ok():
+            return None
+
+    h = health()
+    # 已在运行且版本指纹一致：直接复用；否则优雅停掉旧后端再拉起新代码
+    if h and h.get("build_id") == want_build and not force_restart:
         return True
+
+    if h or force_restart:
+        try:
+            req = urllib.request.Request(
+                base_url + "/api/shutdown", data=b"{}", method="POST",
+                headers={"Content-Type": "application/json", "X-Moyu-Client": "1"},
+            )
+            LOCAL_OPENER.open(req, timeout=3).read()
+        except Exception:
+            pass
+        deadline = time.time() + 8
+        while time.time() < deadline and health():
+            time.sleep(0.3)
+        # 兼容没有 /api/shutdown 的旧版后端：用 netstat 找到监听 PID 强杀（CREATE_NO_WINDOW 防黑框一闪）
+        if health() and IS_WIN:
+            try:
+                raw = subprocess.run(["netstat", "-ano"], capture_output=True,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or b""
+                out = raw.decode("gbk", errors="ignore")
+                pids = set()
+                for line in out.splitlines():
+                    if ":8765" in line and "LISTENING" in line:
+                        parts = line.split()
+                        if parts and parts[-1].isdigit():
+                            pids.add(parts[-1])
+                for pid in pids:
+                    subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception:
+                pass
+            time.sleep(1.0)
+
     if not IS_WIN:
-        return False
+        return bool(health())
     # 完全脱离当前终端控制台启动，避免 Ctrl+C 或父进程退出连带杀掉后端
     flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
     log_path = os.path.join(BASE_DIR, "server.log")
@@ -1503,9 +1667,10 @@ def ensure_backend(base_url):
                          stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
     except Exception:
         return False
-    for _ in range(30):
-        time.sleep(0.3)
-        if ok():
+    for _ in range(40):
+        time.sleep(0.25)
+        nh = health()
+        if nh and nh.get("build_id") == want_build:
             return True
     return False
 

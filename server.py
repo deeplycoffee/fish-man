@@ -31,11 +31,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from scenarios import ScenarioEngine, SCENARIOS, SCENARIO_LABELS
 from emojis import qq_face_emoji, resolve_face_token, merge_surrogates
+from history_store import HistoryStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+LOCAL_CONFIG_PATH = os.path.join(BASE_DIR, "config.local.json")
 NAPCAT_START_LOCK = threading.Lock()
+_HTTP_SERVER = None
+
+
+def compute_build_id():
+    """按核心源码内容计算版本指纹，TUI 据此识别并自动重启旧版后端。"""
+    h = hashlib.sha256()
+    for fn in ("server.py", "scenarios.py", "emojis.py", "history_store.py"):
+        try:
+            with open(os.path.join(BASE_DIR, fn), "rb") as f:
+                h.update(f.read())
+        except Exception:
+            pass
+    return h.hexdigest()[:12]
+
+
+BUILD_ID = compute_build_id()
 
 MODULE_POOL = [
     "auth_service", "order_core", "cache_redis", "pay_channel", "user_repo",
@@ -82,20 +100,32 @@ def clean_cq_text(raw):
 
 
 def load_config():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
+    # 只读 config.json；本机自定义覆盖项放 config.local.json（不入 git），运行期绝不回写 config.json
+    cfg = {}
+    for path in (CONFIG_PATH, LOCAL_CONFIG_PATH):
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    cfg.update(data)
+            except Exception:
+                pass
     cfg.setdefault("listen_host", "127.0.0.1")
     cfg.setdefault("listen_port", 8765)
     cfg.setdefault("onebot_http_url", "http://127.0.0.1:3000")
     cfg.setdefault("onebot_access_token", "")
     cfg.setdefault("fake_cwd", "D:\\projects\\order-service")
     cfg.setdefault("page_title", "pytest - test session")
+    cfg.setdefault("scenario", "log")
     cfg.setdefault("boss_unlock_code", "moyu")
+    cfg.setdefault("protected_groups", [])
+    cfg.setdefault("history_db", "history.db")
     cfg.setdefault("fake_log_enabled", False)
     cfg.setdefault("context_lines", True)
     cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099/webui")
-    cfg.setdefault("napcat_dir", r"C://NapCat//NodeShell//napcat")
-    cfg.setdefault("napcat_bat", r"C://NapCat//start-napcat.bat")
+    cfg.setdefault("napcat_dir", r"C:\NapCat\NodeShell\napcat")
+    cfg.setdefault("napcat_bat", r"C:\NapCat\start-napcat.bat")
     cfg.setdefault("auto_login_on_start", True)
     cfg.setdefault("fake_log_min_sec", 4)
     cfg.setdefault("fake_log_max_sec", 9)
@@ -121,7 +151,7 @@ class BridgeState:
         self.demo_thread = None
         self.ambient = deque(maxlen=1000)
         self.aseq = 0
-        self.engine = ScenarioEngine(cfg.get("scenario", "sql"))
+        self.engine = ScenarioEngine(cfg.get("scenario", "log"))
         self.engine.fake_cwd = cfg.get("fake_cwd")
         self.engine.context_lines = cfg.get("context_lines", True)
         self._session_seq = 0
@@ -131,16 +161,29 @@ class BridgeState:
         self.last_uin = self._load_last_uin()
         self.unread_counts = {}   # session_index -> 未读消息数
         self.last_msgs = {}       # session_index -> 最近一条消息摘要
+        self.last_self_msg = {}   # session_index -> 最近一条自发消息 message_id（用于 /recall）
+        self.pinned_keys = set()  # 置顶的 "type:id" 集合
+        self.last_event_ts = 0.0  # 最近一次收到 OneBot 推送的时间
+        self.started_at = time.time()
         self._last_rc_sync = 0.0
         self._last_autologin_push = ""
         self.ambient_running = False
         self.ambient_thread = None
 
-        for item in cfg["sessions"]:
-            t = item.get("type", "group")
-            tid = int(item.get("id", 0))
-            if tid:
-                self._ensure_session_locked(t, tid)
+        # 本地 SQLite 历史存档
+        hdb = cfg.get("history_db", "history.db")
+        hdb_path = hdb if (hdb == ":memory:" or os.path.isabs(hdb)) else os.path.join(BASE_DIR, hdb)
+        self.hist_store = HistoryStore(hdb_path)
+
+        saved_sessions = self._read_saved_sessions()
+        for item in list(saved_sessions) + list(cfg.get("sessions") or []):
+            try:
+                t = item.get("type", "group")
+                tid = int(item.get("id", 0))
+                if tid and t in ("group", "private"):
+                    self._ensure_session_locked(t, tid)
+            except Exception:
+                pass
         self._load_session_state()
 
     def _ensure_session_locked(self, stype, sid):
@@ -195,17 +238,9 @@ class BridgeState:
         return removed
 
     def persist_sessions(self):
-        try:
-            with self.lock:
-                sess = [{"type": s["type"], "id": s["id"]} for s in self.sessions if s["type"] in ("group", "private")]
-            cfg_path = CONFIG_PATH
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                raw_cfg = json.load(f)
-            raw_cfg["sessions"] = sess
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(raw_cfg, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        # 只写 gitignore 的 session_state.json，绝不回写仓库里的 config.json
+        with self.lock:
+            self._save_session_state_locked()
 
     def nick_module(self, user_id, nickname=""):
         aliases = self.cfg.get("module_aliases", {})
@@ -216,26 +251,28 @@ class BridgeState:
         h = int(hashlib.md5(str(user_id).encode("utf-8")).hexdigest()[:8], 16)
         return MODULE_POOL[h % len(MODULE_POOL)]
 
-    def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url=""):
+    def push_message(self, stype, sid, sender_id, nickname, text, is_self=False, image_url="", msg_id=None, ts_epoch=None):
         idx = self.ensure_session(stype, sid)
         clean_nick = str(nickname or "").strip()
         sender_name = "我" if is_self else (clean_nick[:4] if clean_nick else str(sender_id)[-4:])
         mod = sender_name
-        now = time.localtime()
+        now_ts = float(time.time()) if (ts_epoch is None or abs(time.time() - float(ts_epoch)) < 5) else float(ts_epoch)
         item = {
             "seq": 0,
-            "time": time.strftime("%H:%M:%S", now),
+            "time": time.strftime("%H:%M:%S", time.localtime(now_ts)),
+            "ts_epoch": now_ts,
             "level": "INFO",
             "module": mod,
             "sender_name": sender_name,
             "text": text,
             "is_self": bool(is_self),
             "session_index": idx,
+            "msg_id": "" if msg_id in (None, "") else str(msg_id),
         }
         if image_url:
             self.last_image_url = image_url
         item["lines"] = self.engine.format_chat(item)
-        pre, post = self.engine.context_pair()
+        pre, post = self.engine.context_pair(base_ts=now_ts)
         item["pre"] = pre
         item["post"] = post
         with self.lock:
@@ -246,41 +283,70 @@ class BridgeState:
                 "sender": sender_name,
                 "text": str(text).replace("\n", " ")[:40],
                 "time": item["time"],
-                "ts": time.time(),
+                "ts": now_ts,
             }
             if not is_self:
                 self.unread_counts[idx] = self.unread_counts.get(idx, 0) + 1
             self._save_session_state_locked()
             last_seq = self.seq
+        try:
+            self.hist_store.add(stype, sid, item["msg_id"], int(now_ts), item["time"], sender_name, text, is_self)
+        except Exception:
+            pass
         return item, last_seq
 
     def _session_state_path(self):
         return os.path.join(BASE_DIR, "session_state.json")
 
-    def _load_session_state(self):
-        """启动时恢复各会话最近活跃时间/摘要（按 type:id 存，避免 session_index 重排错位）。"""
+    def _read_state_file(self):
         try:
             with open(self._session_state_path(), "r", encoding="utf-8") as f:
                 saved = json.load(f)
-            if not isinstance(saved, dict):
-                return
-            for s in self.sessions:
-                lm = saved.get(f"{s['type']}:{s['id']}")
-                if isinstance(lm, dict) and lm.get("ts"):
-                    self.last_msgs[s["index"]] = lm
+            return saved if isinstance(saved, dict) else {}
         except Exception:
-            pass
+            return {}
+
+    def _read_saved_sessions(self):
+        saved = self._read_state_file()
+        sess = saved.get("sessions")
+        return sess if isinstance(sess, list) else []
+
+    def _load_session_state(self):
+        """启动时恢复各会话最近活跃时间/摘要与置顶列表。"""
+        saved = self._read_state_file()
+        lm_map = saved.get("last_msgs") if isinstance(saved.get("last_msgs"), dict) else {}
+        # 兼容旧版扁平格式 {"group:123": {...}}
+        for k, v in saved.items():
+            if isinstance(v, dict) and v.get("ts") and k not in lm_map:
+                lm_map[k] = v
+        for s in self.sessions:
+            lm = lm_map.get(f"{s['type']}:{s['id']}")
+            if isinstance(lm, dict) and lm.get("ts"):
+                self.last_msgs[s["index"]] = lm
+            if lm.get("msg_id") and lm.get("self_ts"):
+                self.last_self_msg[s["index"]] = lm["msg_id"]
+        pins = saved.get("pinned")
+        if isinstance(pins, list):
+            self.pinned_keys = set(str(x) for x in pins)
 
     def _save_session_state_locked(self):
         try:
             by_key = {}
+            sess = []
             for s in self.sessions:
+                if s["type"] in ("group", "private"):
+                    sess.append({"type": s["type"], "id": s["id"]})
                 lm = self.last_msgs.get(s["index"])
                 if lm:
                     by_key[f"{s['type']}:{s['id']}"] = lm
+            payload = {
+                "sessions": sess,
+                "last_msgs": by_key,
+                "pinned": sorted(self.pinned_keys),
+            }
             tmp = self._session_state_path() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(by_key, f, ensure_ascii=False)
+                json.dump(payload, f, ensure_ascii=False)
             os.replace(tmp, self._session_state_path())
         except Exception:
             pass
@@ -391,6 +457,7 @@ class BridgeState:
                     "index": idx, "type": s["type"], "id": s["id"],
                     "fake_path": s["fake_path"], "title": s.get("title", ""),
                     "unread": self.unread_counts.get(idx, 0),
+                    "pinned": f"{s['type']}:{s['id']}" in self.pinned_keys,
                     "last_msg": lm,
                     "last_ts": lm["ts"] if lm else 0,
                 })
@@ -473,6 +540,13 @@ class BridgeState:
     def handle_onebot_event(self, ev):
         if not isinstance(ev, dict):
             return
+        self.last_event_ts = time.time()
+        if ev.get("post_type") == "notice" and ev.get("notice_type") in ("group_recall", "friend_recall"):
+            try:
+                self.hist_store.delete_msg(ev.get("message_id"))
+            except Exception:
+                pass
+            return
         sid_ev = ev.get("self_id")
         if sid_ev and str(sid_ev) != self.last_uin:
             try:
@@ -514,7 +588,8 @@ class BridgeState:
             return
         sender = ev.get("sender", {}) or {}
         nickname = sender.get("card") or sender.get("nickname") or ""
-        self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url)
+        self.push_message(stype, sid, sender_id, nickname, text, is_self=is_self, image_url=img_url,
+                          msg_id=ev.get("message_id"), ts_epoch=ev.get("time"))
 
     # ---------- 上次账号记忆与免扫码快速登录 ----------
     def _login_state_file(self):
@@ -825,16 +900,140 @@ class BridgeState:
         if not segs:
             raise RuntimeError("empty message")
         if stype == "group":
-            self.call_onebot("/send_group_msg", {"group_id": sid, "message": segs})
+            j = self.call_onebot("/send_group_msg", {"group_id": sid, "message": segs})
         else:
-            self.call_onebot("/send_private_msg", {"user_id": sid, "message": segs})
+            j = self.call_onebot("/send_private_msg", {"user_id": sid, "message": segs})
+        mid = (j.get("data") or {}).get("message_id") if isinstance(j, dict) else None
         echo_text = ("".join(qq_face_emoji(f) for f in face_ids) + text).strip()
         with self.lock:
             self.recent_sent.append((echo_text, time.time()))
-        self.push_message(stype, sid, sid, "", echo_text, is_self=True)
+        item, _ = self.push_message(stype, sid, sid, "", echo_text, is_self=True, msg_id=mid)
+        if mid is not None:
+            with self.lock:
+                self.last_self_msg[item["session_index"]] = str(mid)
+        return mid
+
+    def is_group_protected(self, stype, sid):
+        """判断群是否属于防误发保护名单（支持群号或群名关键词）。"""
+        if stype != "group":
+            return False
+        rules = self.cfg.get("protected_groups") or []
+        if not rules:
+            return False
+        s = self.get_session_by_target(stype, sid)
+        title = (s.get("title") or "") if s else ""
+        for r in rules:
+            rs = str(r).strip()
+            if rs and (rs == str(sid) or (rs in title and not rs.isdigit())):
+                return True
+        return False
+
+    def get_session_by_target(self, stype, sid):
+        with self.lock:
+            for s in self.sessions:
+                if s["type"] == stype and int(s["id"]) == int(sid):
+                    return s
+        return None
+
+    def recall_last(self, session_index):
+        """撤回当前会话最近一条由本工具发出的消息（NapCat /delete_msg），并同步清本地存档。"""
+        sess = self.get_session(session_index)
+        if not sess:
+            return {"ok": False, "error": "未选择会话"}
+        idx = int(session_index)
+        stype, sid = sess["type"], sess["id"]
+        mid = self.last_self_msg.get(idx)
+        if not mid:
+            rows = self.hist_store.query(stype, sid, 20)
+            for r in reversed(rows):
+                if r.get("is_self") and r.get("msg_id"):
+                    mid = r["msg_id"]
+                    break
+        if not mid:
+            return {"ok": False, "error": "没有找到最近本工具发出的消息可撤回"}
+        try:
+            payload_mid = int(mid) if str(mid).lstrip("-").isdigit() else mid
+            self.call_onebot("/delete_msg", {"message_id": payload_mid}, timeout=10)
+        except Exception as e:
+            return {"ok": False, "error": f"撤回失败：{e}"}
+        try:
+            self.hist_store.delete_msg(mid)
+        except Exception:
+            pass
+        with self.lock:
+            self.last_self_msg.pop(idx, None)
+        return {"ok": True}
+
+    def toggle_pin(self, session_index):
+        sess = self.get_session(session_index)
+        if not sess:
+            return {"ok": False, "error": "session not found"}
+        key = f"{sess['type']}:{sess['id']}"
+        with self.lock:
+            if key in self.pinned_keys:
+                self.pinned_keys.discard(key)
+                pinned = False
+            else:
+                self.pinned_keys.add(key)
+                pinned = True
+            self._save_session_state_locked()
+        return {"ok": True, "pinned": pinned, "sessions": self.public_sessions()}
+
+    def search_archive(self, keyword, session_index=None, limit=15):
+        keyword = str(keyword or "").strip()
+        if not keyword:
+            return {"ok": False, "error": "empty keyword", "lines": []}
+        stype = sid = None
+        if session_index is not None and int(session_index) >= 0:
+            sess = self.get_session(int(session_index))
+            if sess:
+                stype, sid = sess["type"], sess["id"]
+        rows = self.hist_store.search(keyword, stype, sid, limit)
+        out = [{"kind": "dim", "text": f"---- local archive search: {len(rows)} hits for keyword ----"}]
+        for r in reversed(rows):
+            sname = str(r["sender_name"])[:4]
+            item = {"sender_name": sname, "text": r["text"], "is_self": bool(r.get("is_self")), "time": r["time"]}
+            out.extend(self.engine.code_filler(1, 2))
+            out.extend(self.engine.format_chat(item))
+        return {"ok": True, "count": len(rows), "lines": out}
+
+    def status_info(self):
+        webui_ok = bool(self.napcat_webui_info()["reachable"])
+        onebot_ok = False
+        nick, uin_m = "", ""
+        try:
+            j = self.call_onebot("/get_login_info", {}, timeout=3)
+            d = (j or {}).get("data") or {}
+            if d.get("user_id"):
+                onebot_ok = True
+                nick = d.get("nickname", "")
+                uid = str(d.get("user_id"))
+                uin_m = uid[:3] + "****" + uid[-3:] if len(uid) >= 6 else uid
+        except Exception:
+            pass
+        with self.lock:
+            now = time.time()
+            return {
+                "ok": True,
+                "build_id": BUILD_ID,
+                "uptime_sec": int(now - self.started_at),
+                "napcat_running": webui_ok or onebot_ok,
+                "webui_ok": webui_ok,
+                "onebot_http_ok": onebot_ok,
+                "logged_in": onebot_ok,
+                "nickname": nick,
+                "uin_masked": uin_m,
+                "group_count": len(self.groups),
+                "friend_count": len(self.friends),
+                "sessions_count": len(self.sessions),
+                "archive_rows": self.hist_store.total_count(),
+                "last_event_ago_sec": round(now - self.last_event_ts, 1) if self.last_event_ts else None,
+                "scenario": self.engine.scenario,
+                "protected_groups": self.cfg.get("protected_groups") or [],
+            }
 
     def get_history(self, session_index, count=15):
-        """按 session_index 拉取对应群/好友最近聊天记录并渲染为场景行。"""
+        """合并 NapCat 远端缓存与本地 SQLite 存档拉取历史，用同时间线真实日志稀释后渲染。"""
         count = max(1, min(50, int(count)))
         sess = self.get_session(session_index)
         if not sess:
@@ -845,69 +1044,100 @@ class BridgeState:
 
         endpoint = "/get_group_msg_history" if stype == "group" else "/get_friend_msg_history"
         payload = {"group_id": sid, "count": count} if stype == "group" else {"user_id": sid, "count": count}
-        # NapCat 的 schema 中 group_id / user_id 接受 string 或 number，传字符串最稳妥
         payload = {k: str(v) if k != "count" else v for k, v in payload.items()}
 
         j = None
         last_err = None
         for _ in range(2):
             try:
-                j = self.call_onebot(endpoint, payload, timeout=15)
+                j = self.call_onebot(endpoint, payload, timeout=12)
                 last_err = None
                 break
             except Exception as e:
                 last_err = e
-                time.sleep(0.4)
-        if last_err is not None or not isinstance(j, dict):
-            return {"ok": True, "count": 0,
-                    "lines": [{"kind": "dim", "text": f"[cache] 历史消息暂未同步（{str(last_err)[:40]}），可直接发送"}]}
-        data = j.get("data")
-        if not isinstance(data, dict):
-            return {"ok": True, "count": 0,
-                    "lines": [{"kind": "dim", "text": f"[cache] 该会话本地暂无更多历史缓存，可直接发送"}]}
+                time.sleep(0.3)
 
-        msgs = data.get("messages") or []
         self_uin = str(self.login_info.get("user_id") or self.last_uin or "")
-        out_lines = []
-        # 历史拉取同样用加权真实日志稀释，避免连续白字扎堆
-        out_lines.extend(self.engine.code_filler(1, 3))
-        chat_count = 0
-        for m in msgs:
-            try:
-                if not isinstance(m, dict):
-                    continue
-                sender = m.get("sender") or {}
-                if not isinstance(sender, dict):
-                    sender = {}
-                nick = str(sender.get("card") or sender.get("nickname") or "").strip()
-                sender_name = nick[:4] if nick else str(m.get("user_id", ""))[-4:]
+        merged = []
+        seen_mid, seen_ct = set(), set()
+        remote_count = 0
+
+        data = j.get("data") if isinstance(j, dict) else None
+        remote_msgs = data.get("messages") if isinstance(data, dict) else None
+        if isinstance(remote_msgs, list):
+            for m in remote_msgs:
                 try:
+                    if not isinstance(m, dict):
+                        continue
+                    sender = m.get("sender") or {}
+                    if not isinstance(sender, dict):
+                        sender = {}
+                    nick = str(sender.get("card") or sender.get("nickname") or "").strip()
+                    sender_name = "我" if (self_uin and str(m.get("user_id")) == self_uin) else (nick[:4] if nick else str(m.get("user_id", ""))[-4:])
                     ts_sec = int(m.get("time") or time.time())
-                    tstr = time.strftime("%H:%M:%S", time.localtime(ts_sec))
+                    text, _img = self.extract_text(m)
+                    if not text:
+                        text = clean_cq_text(str(m.get("raw_message") or ""))
+                    if not text:
+                        continue
+                    mid = "" if m.get("message_id") in (None, "") else str(m.get("message_id"))
+                    is_self = bool(self_uin and str(m.get("user_id")) == self_uin)
+                    if mid and mid in seen_mid:
+                        continue
+                    seen_mid.add(mid)
+                    seen_ct.add((ts_sec, text))
+                    merged.append({"msg_id": mid, "ts": ts_sec, "sender_name": sender_name, "text": text, "is_self": is_self})
+                    remote_count += 1
+                    try:
+                        self.hist_store.add(stype, sid, mid, ts_sec, time.strftime("%H:%M:%S", time.localtime(ts_sec)), sender_name, text, is_self)
+                    except Exception:
+                        pass
                 except Exception:
-                    ts_sec = int(time.time())
-                    tstr = time.strftime("%H:%M:%S")
-                text, _img = self.extract_text(m)
-                if not text:
-                    text = clean_cq_text(str(m.get("raw_message") or ""))
-                if not text:
                     continue
-            except Exception:
+
+        try:
+            local_rows = self.hist_store.query(stype, sid, max(count * 3, 60))
+        except Exception:
+            local_rows = []
+        for r in local_rows:
+            mid = r.get("msg_id") or ""
+            if mid and mid in seen_mid:
                 continue
-            is_self = bool(self_uin and str(m.get("user_id")) == self_uin)
-            item = {
-                "module": sender_name, "sender_name": sender_name,
-                "text": text, "is_self": is_self, "time": tstr,
-            }
-            if chat_count > 0:
-                out_lines.extend(self.engine.code_filler(2, 4))
-            out_lines.extend(self.engine.format_chat(item))
-            chat_count += 1
-        out_lines.extend(self.engine.code_filler(1, 2))
+            key = (int(r.get("ts", 0)), r.get("text", ""))
+            if key in seen_ct:
+                continue
+            seen_mid.add(mid)
+            seen_ct.add(key)
+            merged.append({"msg_id": mid, "ts": int(r.get("ts", 0)), "sender_name": r["sender_name"], "text": r["text"], "is_self": r["is_self"]})
+
+        merged.sort(key=lambda x: (x["ts"], x["msg_id"]))
+        merged = merged[-count:]
 
         self.mark_session_read(session_index)
-        header = [{"kind": "dim", "text": f"---- recent history: {chat_count} records loaded ----"}]
-        return {"ok": True, "count": len(msgs), "lines": header + out_lines}
+        if not merged:
+            note = "---- recent history: 0 records (local archive empty) ----"
+            lines = [{"kind": "dim", "text": note},
+                     {"kind": "dim", "text": "[cache] 远端缓存与本地存档暂无更早记录；本工具在线收发过的消息会自动永久存档"}]
+            return {"ok": True, "count": 0, "lines": lines}
+
+        out_lines = [{"kind": "dim", "text": f"---- recent history: {len(merged)} records (remote {remote_count} + local archive) ----"}]
+        t_first = float(merged[0]["ts"])
+        out_lines.extend(self.engine.code_filler(1, 2, base_ts=t_first - 0.1, prev_ts=t_first - 3.0))
+        for i, row in enumerate(merged):
+            # 聊天时间取整秒+.9，穿插日志在两条消息之间平滑推进且不超过下一条聊天时间
+            t_chat = float(row["ts"]) + 0.9
+            tstr = time.strftime("%H:%M:%S", time.localtime(t_chat))
+            item = {
+                "module": row["sender_name"], "sender_name": row["sender_name"],
+                "text": row["text"], "is_self": row["is_self"], "time": tstr, "ts_epoch": t_chat,
+            }
+            out_lines.extend(self.engine.format_chat(item))
+            if i + 1 < len(merged):
+                next_t = float(merged[i + 1]["ts"])
+                out_lines.extend(self.engine.code_filler(2, 4, base_ts=next_t, prev_ts=t_chat))
+            else:
+                out_lines.extend(self.engine.code_filler(1, 2, base_ts=t_chat + 1.0, prev_ts=t_chat + 0.1))
+        return {"ok": True, "count": len(merged), "lines": out_lines}
 
     # ---------------- 本地演示模式（不连 QQ 也能测试界面和老板键） ----------------
     def start_demo(self):
@@ -1035,7 +1265,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"ok": True, "ts": time.time()})
+            self._send_json({"ok": True, "ts": time.time(), "build_id": BUILD_ID})
+            return
+
+        if path == "/api/status":
+            self._send_json(STATE.status_info())
             return
 
         if path == "/api/qrcode.png":
@@ -1056,6 +1290,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             self._send_json({
                 "ok": True,
+                "build_id": BUILD_ID,
                 "fake_cwd": STATE.cfg["fake_cwd"],
                 "page_title": STATE.cfg["page_title"],
                 "boss_unlock_code": STATE.cfg["boss_unlock_code"],
@@ -1260,6 +1495,32 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "fake_log_enabled": STATE.cfg["fake_log_enabled"]})
             return
 
+        if path == "/api/shutdown":
+            self._send_json({"ok": True})
+            srv = _HTTP_SERVER
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+            return
+
+        if path == "/api/status":
+            self._send_json(STATE.status_info())
+            return
+
+        if path == "/api/recall":
+            self._send_json(STATE.recall_last(body.get("session_index", -1)))
+            return
+
+        if path == "/api/pin":
+            idx = body.get("session_index")
+            if idx is None and body.get("id"):
+                idx = STATE.ensure_session(body.get("type", "group"), int(body["id"]))
+            self._send_json(STATE.toggle_pin(int(idx) if idx is not None else -1))
+            return
+
+        if path == "/api/search":
+            self._send_json(STATE.search_archive(body.get("keyword", ""), body.get("session_index"), body.get("limit", 15)))
+            return
+
         if path == "/api/history":
             try:
                 idx = body.get("session_index", -1)
@@ -1302,6 +1563,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "target id is required"}, 400)
                     return
                 session_index = STATE.ensure_session(stype, sid)
+
+            # 防误发保护：命中 protected_groups 的群未带 confirm=True 时不直接发，让 TUI 弹二次确认
+            real_stype, real_sid = stype, sid
+            s0 = STATE.get_session(int(session_index)) if session_index is not None else None
+            if s0:
+                real_stype, real_sid = s0["type"], s0["id"]
+            if stype != "demo" and STATE.is_group_protected(real_stype, real_sid) and not body.get("confirm"):
+                s_title = (STATE.get_session_by_target(real_stype, real_sid) or {}).get("title", str(real_sid))
+                self._send_json({"ok": False, "need_confirm": True, "title": s_title,
+                                 "error": f"群「{s_title}」在保护名单中，需确认后发送"})
+                return
 
             # 演示会话不发 NapCat，直接本地回显并模拟一条回复
             if stype == "demo":
@@ -1410,6 +1682,8 @@ def main():
     server = QuietThreadingHTTPServer(
         (cfg["listen_host"], int(cfg["listen_port"])), Handler
     )
+    global _HTTP_SERVER
+    _HTTP_SERVER = server
     print("=" * 64)
     print("  pytest session runner (local bridge)")
     print(f"  listening: http://{cfg['listen_host']}:{cfg['listen_port']}")

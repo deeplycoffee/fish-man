@@ -1,0 +1,21 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8765,
+  "onebot_http_url": "http://127.0.0.1:3000",
+  "onebot_access_token": "",
+  "scenario": "log",
+  "fake_cwd": "D:\\projects\\order-service",
+  "page_title": "pytest - test session",
+  "boss_unlock_code": "moyu",
+  "protected_groups": [],
+  "history_db": "history.db",
+  "fake_log_enabled": false,
+  "context_lines": true,
+  "napcat_webui_url": "http://127.0.0.1:6099/webui",
+  "napcat_dir": "C:\\NapCat\\NodeShell\\napcat",
+  "auto_login_on_start": true,
+  "show_self_sent": true,
+  "max_messages": 400,
+  "module_aliases": {},
+  "sessions": []
+}

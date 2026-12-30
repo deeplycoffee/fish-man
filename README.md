@@ -1,6 +1,6 @@
 # fish-man · 摸鱼终端
 
-> 把 QQ 群聊与私聊伪装成 **真实终端日志流** —— 没有头像、没有气泡、没有聊天气泡框；群友昵称只显示前 4 个字、正文一律普通白字，消息之间穿插按真实频次加权的服务器日志（INFO 白/灰为主，WARN 黄少量，ERROR 红极少）。
+> 把 QQ 群聊与私聊伪装成 **真实终端日志流** —— 没有头像、没有气泡；群友昵称只显示前 4 个字、正文一律普通白字，默认 `/scene log` 让聊天行与周围日志使用**同一套日志模板**，消息之间穿插按真实频次加权的服务器日志（白/灰 80%+，绿约 9%，黄约 7%，红仅约 3%），历史记录由 **NapCat 缓存 + 本地 SQLite 存档**双源合并并按消息原时间线稀释。
 
 **English TL;DR:** `fish-man` disguises QQ chat (via NapCat OneBot 11) as realistic developer terminal logs. Chat bodies stay plain white with 4-character nicknames, interleaved with weighted real-format logs (mostly plain/gray INFO and HTTP access logs, occasional green OK, sparse yellow WARN, very rare red ERROR with dim stack frames). Historical messages are diluted with the same logs when fetched. Includes a **Tab session manager** with **unread badges and unread-first sorting**, auto history loading, **QR login inside the terminal** with **auto quick-login on next launch**, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 
@@ -15,17 +15,17 @@
 
 ## 🖼️ 界面预览
 
-**1. 日志数据流（4 字昵称白字嵌入数据行，穿插真实服务日志）**
+**1. 默认 `/scene log` 同模板日志流（聊天行与日志同格式，按频次加权 5 色，聊天纯白）**
 
 ![日志流场景](docs/screenshot-sql.png)
 
-**2. 会话与登录管理（群聊/私聊列表、未读角标、搜索切换）**
+**2. Tab 会话管理器（置顶在前、其余按最近活跃时间排序，未读黄色高亮显示预览）**
 
 ![会话与登录管理](docs/screenshot-manager.png)
 
-**3. 其他嵌入载体示例（聊天嵌入数据字段混在日志间）**
+**3. 本地历史存档搜索 + emoji 支持 + `/status` 健康自检**
 
-![数据字段示例](docs/screenshot-download.png)
+![历史搜索与自检](docs/screenshot-download.png)
 
 ---
 
@@ -33,15 +33,16 @@
 
 ### 1. 启动 TUI
 
-在 VS Code 底部「终端」面板点 **`+` 新建一个终端**（不影响你正在跑的 `npm run dev` / `pytest`），执行：
+在 VS Code 底部「终端」面板点 **`+` 新建一个终端**（不影响你正在跑的 `npm run dev` / `pytest`），进入项目目录执行：
 
 ```bash
-python "C:\code\work\龙舌兰日落\fish-man\tui.py"
+python tui.py
 ```
 
-（克隆仓库到任意目录后，也可以进入项目目录运行 `python tui.py`。）
+（本机预装路径下也可以直接运行：`python "C:\code\work\龙舌兰日落\fish-man\tui.py"`。）
 
-- 后端 `server.py` 没启动时，会自动以**无窗口独立进程**方式静默拉起（`127.0.0.1:8765`）。
+- **后端版本自检（自动换新版）**：后端 `server.py` 没启动时自动以无窗口独立进程拉起；若 8765 上已经在跑一个**代码版本不一致的旧后端**，TUI 会根据 `build_id` 指纹通过 `/api/shutdown` 自动停掉旧进程并拉起最新代码，再也不用手动查进程。
+- 想手动强制重启后端：**`python tui.py --restart`**。
 - NapCat 未启动时会自动拉起，并关闭了 NapCat 多进程模式（单进程运行，**不会弹出额外空终端窗口**）。
 - 按 `Ctrl+C` 退出 TUI，终端留下一屏干净的 `48 passed` 测试摘要。
 
@@ -56,7 +57,7 @@ python "C:\code\work\龙舌兰日落\fish-man\tui.py"
 
 ### 3. 选群 / 私聊，开始摸鱼
 
-1. 按 **`Tab`** 打开会话管理器（所有群聊和好友都在这里，按**最近活跃时间**排序，越活跃的越靠前）。
+1. 按 **`Tab`** 打开会话管理器（置顶项在最前，其余按**最近活跃时间**倒序排列，未读以黄色徽标高亮）。
 2. 直接打字搜群名关键词，或按 **`↑` / `↓`**（选择器内 `Tab` 下移、`Shift+Tab` 上移）移动，回车进入。
 3. 进入后自动拉取最近 **15 条历史消息**（已被日志稀释穿插）；直接打字 + 回车即可发消息。
 
@@ -82,18 +83,29 @@ python "C:\code\work\龙舌兰日落\fish-man\tui.py"
 > 平时**不自动刷屏**：只有收到群友消息或你发送消息时才穿插日志；想开启空闲背景流可用 `/auto` 开关。
 > 图片、表情、语音、卡片只显示 `[图片]`、`[表情]` 等文本占位；网页版想看原图可用 `/img` 复制图片链接。
 
-## 🧾 历史消息自动加载与日志稀释
+## 🧾 历史消息：本地 SQLite 存档 + 远端合并 + 时间线对齐
 
-- 通过 **`Tab` 回车**、**`F2`/`F3`**、**`/g`**、**`/p`**、**`/u`** 进入或切换任何群聊/私聊时，自动拉取最近 **15 条**历史消息。
-- 拉取的历史**同样被上述真实日志稀释**（每条消息之间穿插 2~4 行日志，首尾也有日志包裹），不会整屏白字扎堆；历史不会回写进实时消息队列造成重复滚动。
-- 手动指令：**`/history [条数]`**（默认 15，最大 50），别名 `/back`。
-- 提示：NapCat 拉历史依赖其本地缓存或 QQ 漫游接口。某些长期未在 NapCat 端活跃的群可能返回“历史暂未同步”，此时直接发一条消息即可正常收发，或换其他群测试。
+- **双源合并，越用越全**（`history_store.py`）：NapCat 本地经常只缓存部分群的历史（实测近半群会返回“消息不存在”），因此后端用纯标准库 **`sqlite3`** 把所有收到/发出的消息实时写入本地 `history.db`（已加入 `.gitignore`）。
+  - 进入会话拉历史时，会同时拉 NapCat 远端缓存并合并本地 `history.db`（按 `message_id` 与 `(时间戳, 内容)` 双重去重，按时间正序排列）。
+  - 从 NapCat 拉到的历史也会顺手回存进本地库；远端接口报错或缓存为空时，只要本工具在线收过消息，本地存档照样能回看，重启也不丢。
+  - 收到撤回通知或主动 `/recall` 时，本地存档对应消息同步删除。
+- **时间线对齐**：历史里穿插的日志不再盖“当前时间”的戳，而是围绕**每条历史消息自己的发生时间**前后浮动生成，看起来就是同一时段产生的连续日志。
+- **长消息不截断**：超长聊天行按终端宽度自动折行续行（续行缩进 4 格、纯白色），不再硬切后半句。
+- **指令**：进入/切换会话自动拉最近 15 条；手动 **`/history [条数]`**（上限 50）；全文搜索本地存档 **`/search 关键词`**。
+
+## 🔒 防误发保护（保护群二次确认）
+
+- 在 `config.local.json` 中配置 `protected_groups`（支持群号或群名关键词，例如 `["老板在的群", 123456789]`）。
+- 命中名单的群用普通回车、`/g 关键词 消息` 或 `/face` 发送时，后端返回 `need_confirm`，终端显示黄色 `[保护确认]` 提示而**不会直接发出**。
+- **15 秒内直接按一次空回车（或输 `/yes`）**才真正发送；输入任何其它内容或超时自动取消。
+- 万一发错已发出去的消息，立即输入 **`/recall`** 可撤回最近一条由本工具发出的消息（调用 NapCat `/delete_msg`，并同步清理本地存档）。
 
 ## 🗂️ Tab 会话管理器与活跃排序、未读徽标
 
 按 **`Tab`** 或 **`/ls`** 打开：
 
-- **按活跃顺序排列**：按每个会话最后一条消息的时间倒序排（最新发言/收到消息的群或私聊永远在最上面，和 QQ 会话列表一致）。打开 Tab 时会自动调用 NapCat `/get_recent_contact` 拉取 QQ 真实的最近会话时间校准顺序（也会把最近活跃的窗口自动纳入列表）；活跃时间同时持久化到本地 `session_state.json`（不入 git），重启后排序不丢。
+- **置顶 + 按活跃顺序排列**：先用 **`/pin`** 置顶当前会话（或 `/pin 群名关键词` 置顶指定群，再输一次取消），置顶会话带 `[置顶]` 徽标永远排在最前；其余会话按最后一条消息时间倒序排列，行内显示最后活跃时间（如 `15:40` 或 `12-30`）。
+- 打开 Tab 时自动调用 NapCat `/get_recent_contact` 拉取 QQ 真实的最近会话时间校准顺序；活跃时间与置顶列表持久化在本地 `session_state.json`（不入 git，也不会回写 `config.json`）。
 - **未读不丢但不再压过活跃时间**：未读只作为醒目徽标显示（黄色高亮行 + `[未读N]` + 消息预览），不再把“未读多但很久没说话”的群硬顶到最前面。
 - **未读展示**：未读行以**黄色高亮**显示 `[未读N]` 和最后一条消息摘要（`发送人:内容预览`），顶部状态栏统计当前未读会话总数；打开选择器时新消息进来也会实时刷新重排，光标尽量停留在当前选中项不乱跳。
 - **自动已读**：正在正常聊天界面查看的当前会话不会累计未读；进入会话并拉取历史后，该会话未读自动清零。
@@ -138,7 +150,11 @@ python "C:\code\work\龙舌兰日落\fish-man\tui.py"
 | `/g 关键词 消息` 或 `/g 群号 [消息]` | 按群名关键词或群号切群，可顺手直接发送（例：`/g 摸鱼 今晚走吗`） |
 | `/p 关键词 消息` 或 `/p QQ号 [消息]` | 按昵称关键词或 QQ 号切私聊并发送 |
 | `/rm` | 从已添加会话列表移除当前会话（同时写回 `config.json`） |
-| `/history [条数]`（或 `/back`） | 手动拉取当前会话最近 N 条历史（已用日志稀释） |
+| `/history [条数]` | 手动拉取当前会话最近 N 条历史（NapCat + 本地 SQLite 合并，已用同时间线日志稀释） |
+| `/search 关键词` | 在本地历史存档（SQLite）中全文搜索 |
+| `/recall` | 撤回最近一条由本工具发出的消息（同步从本地存档移除） |
+| `/pin` / `/pin 关键词` | 置顶 / 取消置顶当前会话或指定群（Tab 里置顶项在最前） |
+| `/status` | 查看健康状态：代码指纹、运行时长、NapCat/OneBot/QQ 登录状态、群友数、存档条数、保护群规则 |
 | `F4` / `/clear` 或 `/cls` | 清屏并清空后端内存消息缓存 |
 | `F7` / `/blind` | 盲打模式：输入在屏幕上显示为 hex 数据块，原文绝不上屏 |
 | `F8` / `/tail`（再按一次退出） | 只读全屏日志流（VS Code 中 `F8` 可能被“下一个问题”抢走，推荐 `/tail`） |
@@ -163,13 +179,14 @@ python "C:\code\work\龙舌兰日落\fish-man\tui.py"
 
 | 场景名 | 聊天正文伪装成 |
 |---|---|
-| `sql`（默认） | 查询结果 JSON 行：`[ROW ] { "id": ..., "src": "昵称前4字", "remark": "聊天内容", "code": 200 }` |
+| `log`（默认） | **与周围日志完全同模板**的日志行：`15:48:01.123 INFO [http-nio-8080-exec-14] [trace] c.d.o.service.MsgHandler - remark="聊天内容" from="昵称"` 等三种变体，时间戳毫秒与相邻日志同一时间线 |
+| `sql` | 查询结果 JSON 行：`[ROW ] { "id": ..., "src": "昵称前4字", "remark": "聊天内容", "code": 200 }` |
 | `download` | 下载任务注释：`[DL  ] worker=昵称 pct=72% \| note=聊天内容` |
 | `error` | 中间件请求体日志：`[INFO] [http.middleware] ... who=昵称 body="聊天内容"` |
 | `vite` | WebSocket 帧日志：`[vite] [ws:5173] <- frame from=昵称 data="聊天内容" len=...` |
 | `pytest` | 普通日志消息：`[INFO] [昵称前4字] 聊天内容` |
 
-支持简写：`/scene sql`、`/scene dl`（download）、`/scene err`（error）、`/scene ws`（vite）、`/scene test`（pytest）。
+支持简写：`/scene log`（或 `/scene 0`）、`/scene sql`、`/scene dl`（download）、`/scene err`（error）、`/scene ws`（vite）、`/scene test`（pytest）。
 
 ### 网页 / VS Code 扩展标签页方式（可选）
 
@@ -213,19 +230,30 @@ python "C:\code\work\龙舌兰日落\fish-man\tui.py"
 
 ---
 
-## ⚙️ `config.json` 常用配置
+## ⚙️ 配置文件与“仓库永不脏”机制
+
+- **`config.json`**：仓库自带的基础配置，**运行期永远不会被程序回写**（加群/删会话/置顶只写本地 `session_state.json`），因此 `git status` 不会因为正常使用而变脏。
+- **`config.local.json`**（已加入 `.gitignore`）：本机个人覆盖配置。想改暗号、改 NapCat 路径、设置保护群时，把对应字段写在这里即可，不需要改动仓库的 `config.json`；新机器也可参考 `config.example.json`。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `listen_host` / `listen_port` | `127.0.0.1` / `8765` | 本地桥接后端监听地址（只允许本机） |
+| `listen_host` / `listen_port` | `127.0.0.1` / `8765` | 本地桥接后端监听地址 |
 | `onebot_http_url` | `http://127.0.0.1:3000` | NapCat OneBot HTTP 服务端地址 |
+| `scenario` | `log` | 默认聊天嵌入模板（`log` 为与日志完全一致的同模板格式） |
 | `boss_unlock_code` | `moyu` | 老板警戒态解除暗号 |
+| `protected_groups` | `[]` | 防误发保护群（群号或群名关键词数组），发送需空回车二次确认 |
+| `history_db` | `history.db` | 本地 SQLite 历史存档文件名（可用 `:memory:` 做测试） |
 | `context_lines` | `true` | 是否在实时对话前后穿插真实日志 |
 | `fake_log_enabled` | `false` | 是否默认开启空闲背景流（平时不刷屏，建议保持 `false`） |
 | `show_self_sent` | `true` | 自己是否发言回显在终端 |
 | `napcat_dir` | `C:\NapCat\NodeShell\napcat` | NapCat 配置目录 |
 | `auto_login_on_start` | `true` | 后端启动时自动免扫码恢复上次账号 |
-| `sessions` | `[]` | 持久化的已添加会话列表（`/rm` 或选择会话自动维护） |
+
+## ✅ 测试与持续集成
+
+- 离线单元测试位于 `tests/test_core.py`（纯标准库 `unittest`，覆盖 CQ 码清洗与异常容错、代理对合并与键盘读取、日志颜色权级与零源码检查、历史 `base_ts` 时间戳对齐、SQLite 存档合并与远端失败回退、长消息折行无损、置顶与活跃排序、撤回逻辑与存档清理、保护群二次确认、`config.local.json` 覆盖合并、会话持久化不写 `config.json`）。
+- 运行测试：`python -m unittest discover -s tests -v`
+- 每次 push 到 `main` 会自动运行 GitHub Actions（`.github/workflows/test.yml`，Windows 环境执行 `py_compile` + `unittest`）。
 
 ---
 
