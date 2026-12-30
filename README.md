@@ -23,17 +23,13 @@
 
 ![实机双向聊天效果](docs/screenshot-real-chat.png)
 
-**3. 默认 `/scene log` 同模板日志流（聊天行与日志同格式，按频次加权 5 色，聊天纯白）**
+**3. 按下 `Tab` 会话管理器（VS Code 实机风格渲染 · 合成演示数据：置顶在前，其余按最近活跃排序；`[有人@你]`、`[未读N]` 黄色高亮带预览与最后活跃时间）**
 
-![日志流场景](docs/screenshot-sql.png)
+![Tab 会话管理器预览](docs/screenshot-picker.png)
 
-**4. Tab 会话管理器（置顶在前、其余按最近活跃时间排序，未读黄色高亮显示预览）**
+**4. 首次登录扫码（VS Code 实机风格渲染 · 演示用合成矩阵非真实凭证：`/qr` 直接在终端画二维码，扫码确认后自动登录并记忆账号）**
 
-![会话与登录管理](docs/screenshot-manager.png)
-
-**5. 本地历史存档搜索 + emoji 支持 + `/status` 健康自检**
-
-![历史搜索与自检](docs/screenshot-download.png)
+![首次登录终端扫码预览](docs/screenshot-login.png)
 
 ---
 
