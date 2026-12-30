@@ -567,5 +567,109 @@ class CommandMenuTests(unittest.TestCase):
         self.assertEqual(ui.region_top(), 28)
 
 
+class PortabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_resolve_napcat_dirs_custom_and_portable(self):
+        root = self.tmpdir.name
+        # 构造 NodeShell 形态：<root>/D_NapCat/index.js + napcat/config
+        shell = os.path.join(root, "D_NapCat")
+        os.makedirs(os.path.join(shell, "napcat", "config"))
+        open(os.path.join(shell, "index.js"), "w").write("// stub")
+        node_dir, home = server.resolve_napcat_dirs({"napcat_dir": shell}, base_dir=root)
+        self.assertEqual(os.path.normpath(node_dir), os.path.normpath(shell))
+        self.assertEqual(os.path.normpath(home), os.path.normpath(os.path.join(shell, "napcat")))
+
+        # 传 napcat 配置子目录也能识别
+        nd2, hm2 = server.resolve_napcat_dirs({"napcat_dir": os.path.join(shell, "napcat")}, base_dir=root)
+        self.assertEqual(os.path.normpath(nd2), os.path.normpath(shell))
+
+        # config 里的路径在另一台机器上不存在时，自动回退到项目内便携目录（若存在）
+        portable_shell = os.path.join(root, "NapCat", "NodeShell")
+        os.makedirs(os.path.join(portable_shell, "napcat", "config"))
+        open(os.path.join(portable_shell, "index.js"), "w").write("// stub")
+        nd3, hm3 = server.resolve_napcat_dirs({"napcat_dir": "Z:\\nonexistent\\path\\napcat"}, base_dir=root)
+        self.assertEqual(os.path.normpath(nd3), os.path.normpath(portable_shell))
+
+    def test_merge_and_provision_onebot_config_idempotent(self):
+        ndir = os.path.join(self.tmpdir.name, "NodeShell")
+        nhome = os.path.join(ndir, "napcat")
+        os.makedirs(os.path.join(nhome, "config"))
+        open(os.path.join(ndir, "index.js"), "w").write("// stub")
+        cfg_dir = os.path.join(nhome, "config")
+        # 预置用户自己的 websocketServers 和已存在的按账号配置
+        existing = {
+            "network": {
+                "httpServers": [],
+                "httpClients": [],
+                "websocketServers": [{"name": "keep-me", "port": 3001}],
+            },
+            "parseMultMsg": True,
+        }
+        with open(os.path.join(cfg_dir, "onebot11_123456.json"), "w", encoding="utf-8") as f:
+            json.dump(existing, f)
+        w1 = server.provision_onebot_config_files(nhome, 3000, "http://127.0.0.1:8765/onebot")
+        self.assertTrue(w1)
+        w2 = server.provision_onebot_config_files(nhome, 3000, "http://127.0.0.1:8765/onebot")
+        self.assertEqual(w2, [])  # 第二次完全幂等，不再重写文件
+
+        for fn in ("onebot11.json", "onebot11_123456.json"):
+            d = json.load(open(os.path.join(cfg_dir, fn), encoding="utf-8"))
+            self.assertEqual(len(d["network"]["httpServers"]), 1)
+            self.assertEqual(len(d["network"]["httpClients"]), 1)
+            self.assertEqual(d["network"]["httpClients"][0]["url"], "http://127.0.0.1:8765/onebot")
+            self.assertFalse(d["network"]["httpClients"][0]["reportSelfMessage"])
+        d_uin = json.load(open(os.path.join(cfg_dir, "onebot11_123456.json"), encoding="utf-8"))
+        self.assertTrue(d_uin["parseMultMsg"])
+        self.assertEqual(d_uin["network"]["websocketServers"][0]["port"], 3001)
+        env_txt = open(os.path.join(cfg_dir, ".env"), encoding="utf-8").read()
+        self.assertIn("NAPCAT_DISABLE_MULTI_PROCESS=1", env_txt)
+
+    def test_provisioned_used_by_bridge_hot_apply_diff_only(self):
+        # Bridge.ensure_onebot_provisioned 只在 NapCat 已安装时写文件，且配置一致时不调用 SetConfig
+        ndir = os.path.join(self.tmpdir.name, "NodeShell")
+        nhome = os.path.join(ndir, "napcat")
+        os.makedirs(os.path.join(nhome, "config"))
+        open(os.path.join(ndir, "index.js"), "w").write("// stub")
+        b = IsolatedBridge(self.tmpdir.name, napcat_dir=nhome, listen_port=18765)
+        try:
+            calls = []
+            b.napcat_webui_info = lambda: {"reachable": True, "host": "127.0.0.1", "port": 16099, "token": "t", "url": "http://127.0.0.1:16099/webui?token=t"}
+            merged_net = server.merge_onebot_network({}, 13000, "http://127.0.0.1:18765/onebot", "")
+
+            def fake_webui(ep, payload=None):
+                calls.append(ep)
+                if ep.endswith("GetConfig"):
+                    return {"code": 0, "data": merged_net}
+                return {"code": 0, "data": None}
+
+            b.webui_api = fake_webui
+            r = b.ensure_onebot_provisioned(hot_apply=True)
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["hot_applied"])
+            self.assertFalse(any("SetConfig" in c for c in calls))  # 已一致，不触发 SetConfig
+        finally:
+            b.hist_store.close()
+
+    def test_tui_base_url_respects_custom_port(self):
+        d = os.path.join(self.tmpdir.name, "cfg")
+        os.makedirs(d)
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"listen_host": "127.0.0.1", "listen_port": 9765}, f)
+        self.assertEqual(tui.resolve_local_base_url(d), "http://127.0.0.1:9765")
+        with open(os.path.join(d, "config.local.json"), "w", encoding="utf-8") as f:
+            json.dump({"listen_port": 18765}, f)
+        self.assertEqual(tui.resolve_local_base_url(d), "http://127.0.0.1:18765")
+
+    def test_setup_script_compile_and_default_path(self):
+        import setup_napcat
+        self.assertTrue(setup_napcat.ASSET_FULL.endswith(".zip"))
+        self.assertTrue(os.path.isfile(os.path.join(setup_napcat.BASE_DIR, "setup_napcat.py")))
+
+
 if __name__ == "__main__":
     unittest.main()

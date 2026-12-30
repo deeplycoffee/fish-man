@@ -14,7 +14,7 @@
   "fake_log_enabled": false,
   "context_lines": true,
   "napcat_webui_url": "http://127.0.0.1:6099/webui",
-  "napcat_dir": "C:\\NapCat\\NodeShell\\napcat",
+  "napcat_dir": "",
   "auto_login_on_start": true,
   "show_self_sent": true,
   "max_messages": 400,

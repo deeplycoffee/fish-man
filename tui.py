@@ -19,6 +19,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import qrterm
@@ -1782,9 +1783,34 @@ def compute_build_id():
     return h.hexdigest()[:12]
 
 
+def resolve_local_base_url(base_dir=BASE_DIR):
+    """读取 config.json 与 config.local.json 的监听地址/端口（不硬编码 8765），用于跨机器自定义端口。"""
+    host, port = "127.0.0.1", 8765
+    for fn in ("config.json", "config.local.json"):
+        p = os.path.join(base_dir, fn)
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    h = str(d.get("listen_host") or "").strip()
+                    if h and h not in ("0.0.0.0", "::"):
+                        host = h
+                    if d.get("listen_port"):
+                        port = int(d["listen_port"])
+            except Exception:
+                pass
+    return f"http://{host}:{port}"
+
+
 def main():
-    base_url = "http://127.0.0.1:8765"
+    base_url = resolve_local_base_url()
     force_restart = "--restart" in sys.argv[1:]
+    if "--setup-napcat" in sys.argv[1:]:
+        import runpy
+        sys.argv = [os.path.join(BASE_DIR, "setup_napcat.py")] + [a for a in sys.argv[1:] if a != "--setup-napcat"]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+        return
     if not ensure_backend(base_url, force_restart=force_restart):
         print("启动本地桥接服务失败，请先运行 python server.py")
         return
@@ -1822,14 +1848,15 @@ def ensure_backend(base_url, force_restart=False):
         # 兼容没有 /api/shutdown 的旧版后端：用 netstat 找到监听 PID 强杀（CREATE_NO_WINDOW 防黑框一闪）
         if health() and IS_WIN:
             try:
+                port_str = str(urllib.parse.urlparse(base_url).port or 8765)
                 raw = subprocess.run(["netstat", "-ano"], capture_output=True,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or b""
                 out = raw.decode("gbk", errors="ignore")
                 pids = set()
                 for line in out.splitlines():
-                    if ":8765" in line and "LISTENING" in line:
+                    if "LISTENING" in line:
                         parts = line.split()
-                        if parts and parts[-1].isdigit():
+                        if len(parts) >= 2 and parts[1].endswith(":" + port_str) and parts[-1].isdigit():
                             pids.add(parts[-1])
                 for pid in pids:
                     subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True,

@@ -13,3 +13,5 @@ login_state.json
 session_state.json
 history.db*
 config.local.json
+/NapCat/
+*.miora

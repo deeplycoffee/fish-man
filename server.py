@@ -12,11 +12,13 @@ pytest-moyu 本地桥接后端（纯 Python 标准库，无需 pip 安装任何�
 """
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -54,6 +56,208 @@ def compute_build_id():
 
 
 BUILD_ID = compute_build_id()
+APP_VERSION = "0.5.0"
+
+
+# ---------------- 跨机器 NapCat 路径自动识别与 OneBot 配置自适配 ----------------
+def _is_napshell_dir(path):
+    return bool(path) and os.path.isfile(os.path.join(path, "index.js"))
+
+
+def _probe_napcat_candidate(cand):
+    """识别 NapCat 安装目录（既接受 NodeShell 根目录，也接受其中的 napcat 配置目录）。
+    返回 (node_dir, napcat_home) 或 None。"""
+    if not cand:
+        return None
+    c = os.path.normpath(os.path.abspath(cand))
+    if _is_napshell_dir(c):
+        home = os.path.join(c, "napcat")
+        if not os.path.isdir(home) and os.path.isdir(os.path.join(c, "config")):
+            home = c
+        return c, home
+    parent = os.path.dirname(c)
+    if _is_napshell_dir(parent) and (os.path.isdir(os.path.join(c, "config")) or os.path.basename(c).lower() == "napcat"):
+        return parent, c
+    return None
+
+
+def resolve_napcat_dirs(cfg=None, base_dir=BASE_DIR):
+    """按优先级自动寻找 NapCat 目录，返回 (node_dir, napcat_home)。
+    优先顺序：环境变量 FISH_MAN_NAPCAT_DIR / NAPCAT_DIR > config.local.json/napcat_dir > 项目内便携 NapCat > 常见安装位置。
+    任何候选在本机不存在时会自动跳过，避免把 A 机器的绝对路径强塞给 B 机器。"""
+    cfg = cfg or {}
+    explicit = (
+        os.environ.get("FISH_MAN_NAPCAT_DIR")
+        or os.environ.get("NAPCAT_DIR")
+        or cfg.get("napcat_dir")
+        or ""
+    )
+    explicit = os.path.expanduser(os.path.expandvars(str(explicit).strip())) if explicit else ""
+    raw_candidates = []
+    if explicit:
+        raw_candidates.append(explicit if os.path.isabs(explicit) else os.path.join(base_dir, explicit))
+    raw_candidates.extend([
+        os.path.join(base_dir, "NapCat", "NodeShell"),
+        os.path.join(base_dir, "NapCat"),
+        os.path.join(base_dir, "NapCatNodeShell"),
+        r"C:\NapCat\NodeShell",
+        r"C:\NapCat",
+        r"D:\NapCat\NodeShell",
+        r"D:\NapCat",
+        r"C:\NapCatQQ\NodeShell",
+    ])
+    seen = set()
+    for cand in raw_candidates:
+        nc = os.path.normpath(os.path.abspath(cand))
+        if nc in seen:
+            continue
+        seen.add(nc)
+        hit = _probe_napcat_candidate(nc)
+        if hit:
+            return hit
+    # 都没找到时返回项目内便携默认位置（供 setup_napcat.py 安装或给出清晰提示）
+    node_dir = os.path.normpath(os.path.join(base_dir, "NapCat", "NodeShell"))
+    return node_dir, os.path.join(node_dir, "napcat")
+
+
+def merge_onebot_network(full_cfg, http_port, callback_url, token=""):
+    """合并 OneBot 11 的 httpServers 与 httpClients 配置（幂等、保留原有其他配置不变）。"""
+    out = copy.deepcopy(full_cfg) if isinstance(full_cfg, dict) else {}
+    net = out.get("network")
+    if not isinstance(net, dict):
+        net = {}
+        out["network"] = net
+
+    http_port = int(http_port)
+    hs = net.get("httpServers")
+    hs = list(hs) if isinstance(hs, list) else []
+    srv_entry = {
+        "name": "fish-man-http",
+        "enable": True,
+        "port": http_port,
+        "host": "127.0.0.1",
+        "enableCors": True,
+        "enableWebsocket": False,
+        "messagePostFormat": "array",
+        "token": token or "",
+        "debug": False,
+    }
+    matched = False
+    new_hs = []
+    for e in hs:
+        if not isinstance(e, dict):
+            continue
+        e_port = e.get("port")
+        is_ours = (e.get("name") in ("fish-man-http", "fishman-http-server")) or (
+            str(e_port).isdigit() and int(e_port) == http_port
+        )
+        if is_ours and not matched:
+            merged_e = dict(e)
+            merged_e.update(srv_entry)
+            new_hs.append(merged_e)
+            matched = True
+        elif e.get("name") in ("fish-man-http", "fishman-http-server"):
+            continue  # 去重旧的同名条目
+        else:
+            new_hs.append(e)
+    if not matched:
+        new_hs.append(srv_entry)
+    net["httpServers"] = new_hs
+
+    hc = net.get("httpClients")
+    hc = list(hc) if isinstance(hc, list) else []
+    cli_entry = {
+        "name": "fish-man-report",
+        "enable": True,
+        "url": callback_url,
+        "messagePostFormat": "array",
+        "reportSelfMessage": False,
+        "token": token or "",
+        "debug": False,
+    }
+    matched_c = False
+    new_hc = []
+    for e in hc:
+        if not isinstance(e, dict):
+            continue
+        is_ours = (e.get("name") in ("fish-man-report", "fishman-report")) or (e.get("url") == callback_url)
+        if is_ours and not matched_c:
+            merged_e = dict(e)
+            merged_e.update(cli_entry)
+            new_hc.append(merged_e)
+            matched_c = True
+        elif e.get("name") in ("fish-man-report", "fishman-report"):
+            continue
+        else:
+            new_hc.append(e)
+    if not matched_c:
+        new_hc.append(cli_entry)
+    net["httpClients"] = new_hc
+    return out
+
+
+def provision_onebot_config_files(napcat_home, http_port, callback_url, token=""):
+    """把 OneBot HTTP 服务端与上报地址写进 NapCat 配置文件（首次冷启动即生效），并禁用多进程弹窗。
+    只有内容真的变化时才写盘，避免频繁改 mtime。返回写入/更新的文件路径列表。"""
+    cfg_dir = os.path.join(napcat_home, "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    changed_files = []
+
+    # 1. .env 禁多进程（防子进程 fork 弹黑框/终端窗口）
+    env_path = os.path.join(cfg_dir, ".env")
+    old_env = ""
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                old_env = f.read()
+        except Exception:
+            pass
+    new_env = old_env
+    for kv in ("NAPCAT_DISABLE_MULTI_PROCESS=1", "NAPCAT_DISABLE_MULTIPROCESSING=1"):
+        key = kv.split("=", 1)[0]
+        if key not in new_env:
+            if new_env and not new_env.endswith("\n"):
+                new_env += "\n"
+            new_env += kv + "\n"
+    if new_env != old_env:
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write(new_env)
+        changed_files.append(env_path)
+
+    # 2. onebot11.json 默认模板 + 所有已存在的 onebot11_<uin>.json（登录后 NapCat 读取按账号的文件）
+    targets = [os.path.join(cfg_dir, "onebot11.json")]
+    try:
+        for fn in sorted(os.listdir(cfg_dir)):
+            if fn.startswith("onebot11_") and fn.endswith(".json"):
+                p = os.path.join(cfg_dir, fn)
+                if p not in targets:
+                    targets.append(p)
+    except Exception:
+        pass
+
+    default_tpl = {
+        "network": {
+            "httpServers": [], "httpSseServers": [], "httpClients": [],
+            "websocketServers": [], "websocketClients": [], "plugins": [],
+        },
+        "musicSignUrl": "", "enableLocalFile2Url": False, "parseMultMsg": False, "imageDownloadProxy": "",
+    }
+    for p in targets:
+        cur = None
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    cur = json.load(f)
+            except Exception:
+                cur = None
+        merged = merge_onebot_network(cur if isinstance(cur, dict) else default_tpl, http_port, callback_url, token)
+        if merged != cur:
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(merged, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, p)
+            changed_files.append(p)
+    return changed_files
 
 MODULE_POOL = [
     "auth_service", "order_core", "cache_redis", "pay_channel", "user_repo",
@@ -126,8 +330,8 @@ def load_config():
     cfg.setdefault("fake_log_enabled", False)
     cfg.setdefault("context_lines", True)
     cfg.setdefault("napcat_webui_url", "http://127.0.0.1:6099/webui")
-    cfg.setdefault("napcat_dir", r"C:\NapCat\NodeShell\napcat")
-    cfg.setdefault("napcat_bat", r"C:\NapCat\start-napcat.bat")
+    cfg.setdefault("napcat_dir", "")
+    cfg.setdefault("napcat_bat", "")
     cfg.setdefault("auto_login_on_start", True)
     cfg.setdefault("fake_log_min_sec", 4)
     cfg.setdefault("fake_log_max_sec", 9)
@@ -135,6 +339,9 @@ def load_config():
     cfg.setdefault("max_messages", 400)
     cfg.setdefault("module_aliases", {})
     cfg.setdefault("sessions", [])
+    node_dir, napcat_home = resolve_napcat_dirs(cfg)
+    cfg["napcat_node_dir"] = node_dir
+    cfg["napcat_dir"] = napcat_home
     return cfg
 
 
@@ -767,7 +974,7 @@ class BridgeState:
         running = self.ensure_napcat_running(15)
         if not running:
             return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
-                    "message": "NapCat 未能启动，请检查 C:////NapCat////NodeShell"}
+                    "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署，或在 config.local.json 中设置 napcat_dir"}
         target = str(uin or self.last_uin or "").strip()
 
         # 已登录快速通道
@@ -847,7 +1054,7 @@ class BridgeState:
         prefix = wcfg.get("prefix") or ""
         base = f"http://{host}:{port}{prefix}" if prefix else f"http://{host}:{port}"
         url = f"{base}/webui?token={token}" if token else f"{base}/webui"
-        return {"url": url, "host": host, "port": port, "token": token, "reachable": self._tcp_open(host, port)}
+        return {"url": url, "host": host, "port": port, "token": token, "prefix": prefix, "reachable": self._tcp_open(host, port)}
 
     def qr_image_path(self):
         nd = self.cfg.get("napcat_dir", "")
@@ -859,7 +1066,7 @@ class BridgeState:
         token = info.get("token", "")
         if not token:
             raise RuntimeError("未读取到 WebUI token")
-        base = f"http://{info['host']}:{info['port']}"
+        base = f"http://{info['host']}:{info['port']}{info.get('prefix', '')}"
         cred = getattr(self, "_webui_cred", "")
         if not cred:
             h = hashlib.sha256((token + ".napcat").encode("utf-8")).hexdigest()
@@ -882,18 +1089,64 @@ class BridgeState:
             self._webui_cred = ""
             raise RuntimeError(f"WebUI API HTTP {e.code}")
 
+    def ensure_onebot_provisioned(self, hot_apply=True):
+        """跨机器自适配 OneBot 11 网络配置：
+        - 自动写 onebot11.json（及已存在的 onebot11_<uin>.json）和 .env，保证冷启动/首登后 HTTP 3000 与上报回调可用；
+        - 若 NapCat 已登录且 WebUI 在线，先 GetConfig 对比，有差异才 SetConfig 热生效（幂等，不重启 NapCat、不闪断连接）。"""
+        node_dir, napcat_home = resolve_napcat_dirs(self.cfg)
+        self.cfg["napcat_node_dir"] = node_dir
+        self.cfg["napcat_dir"] = napcat_home
+        reachable = self.napcat_webui_info()["reachable"]
+        if not (os.path.isfile(os.path.join(node_dir, "index.js")) or reachable):
+            return {"ok": False, "installed": False, "hot_applied": False,
+                    "error": "未找到 NapCat（可运行 python setup_napcat.py 一键安装，或在 config.local.json 设置 napcat_dir）"}
+
+        try:
+            http_port = urllib.parse.urlparse(self.cfg.get("onebot_http_url", "http://127.0.0.1:3000")).port or 3000
+        except Exception:
+            http_port = 3000
+        listen_port = int(self.cfg.get("listen_port", 8765))
+        callback_url = f"http://127.0.0.1:{listen_port}/onebot"
+        token = self.cfg.get("onebot_access_token", "") or ""
+
+        try:
+            provision_onebot_config_files(napcat_home, http_port, callback_url, token)
+        except Exception as e:
+            return {"ok": False, "installed": True, "hot_applied": False, "error": f"写配置文件失败: {e}"}
+
+        hot_applied = False
+        if hot_apply and reachable:
+            try:
+                gj = self.webui_api("/api/OB11Config/GetConfig")
+                cur = (gj or {}).get("data") if isinstance(gj, dict) else None
+                # NapCat 未登录时 GetConfig 返回 code != 0（"Not Login"），此时跳过，首登成功后由 login 流程再热应用
+                if gj.get("code") == 0 and isinstance(cur, dict):
+                    merged = merge_onebot_network(cur, http_port, callback_url, token)
+                    if merged != cur:
+                        sj = self.webui_api("/api/OB11Config/SetConfig", {"config": json.dumps(merged, ensure_ascii=False)})
+                        hot_applied = (sj or {}).get("code") == 0
+                    else:
+                        hot_applied = True  # 已经是期望配置，无需重复 SetConfig
+            except Exception:
+                hot_applied = False
+        return {"ok": True, "installed": True, "hot_applied": hot_applied,
+                "http_port": http_port, "callback_url": callback_url, "napcat_dir": napcat_home}
+
     def ensure_napcat_running(self, wait_sec=20):
         # 全局串行化启动，防止启动期多个后台线程同时拉起多个 index.js
         with NAPCAT_START_LOCK:
+            # 先自适配目录与 OneBot 网络配置（幂等；已配好时不触发热重载）
+            prov = self.ensure_onebot_provisioned(hot_apply=True)
+            self._last_prov = prov
             if self.napcat_webui_info()["reachable"]:
                 return True
-            napcat_cfg_dir = os.path.normpath(self.cfg.get("napcat_dir") or r"C://NapCat//NodeShell//napcat")
-            node_dir = os.path.dirname(napcat_cfg_dir)
-            if not os.path.exists(os.path.join(node_dir, "index.js")):
-                node_dir = r"C://NapCat//NodeShell"
+            node_dir = os.path.normpath(prov.get("napcat_node_dir") or self.cfg.get("napcat_node_dir") or resolve_napcat_dirs(self.cfg)[0])
             node_exe = os.path.join(node_dir, "node.exe")
+            if not os.path.exists(node_exe):
+                # 非自包含 NapCat（NapCat.Shell.zip）可用系统 PATH 里的 node 运行
+                node_exe = shutil.which("node") or ""
             index_js = os.path.join(node_dir, "index.js")
-            if not os.path.exists(node_exe) or not os.path.exists(index_js):
+            if not node_exe or not os.path.exists(index_js):
                 return False
             # 若 45 秒内刚拉起过 NapCat（WebUI 还在初始化），只等不重复拉起
             now = time.time()
@@ -1133,6 +1386,7 @@ class BridgeState:
             return {
                 "ok": True,
                 "build_id": BUILD_ID,
+                "version": APP_VERSION,
                 "uptime_sec": int(now - self.started_at),
                 "napcat_running": webui_ok or onebot_ok,
                 "webui_ok": webui_ok,
@@ -1403,7 +1657,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"ok": True, "ts": time.time(), "build_id": BUILD_ID})
+            self._send_json({"ok": True, "ts": time.time(), "build_id": BUILD_ID, "version": APP_VERSION})
             return
 
         if path == "/api/status":
@@ -1537,6 +1791,11 @@ class Handler(BaseHTTPRequestHandler):
             action = body.get("action", "login")
             if action == "auto_login":
                 res = STATE.try_quick_login(uin=body.get("uin"), wait_sec=int(body.get("wait_sec", 15)))
+                if res.get("logged_in") or res.get("ok"):
+                    try:
+                        res["onebot"] = STATE.ensure_onebot_provisioned(hot_apply=True)
+                    except Exception:
+                        pass
                 self._send_json(res)
                 return
             if action == "open_webui":
@@ -1604,13 +1863,28 @@ class Handler(BaseHTTPRequestHandler):
                         os.startfile(qp)
                     except Exception:
                         pass
-                msg = "二维码已就绪" if qp else ("NapCat 已启动但二维码尚未生成（可能已登录或启动中）" if running else "NapCat 启动失败，请检查启动脚本")
+                msg = "二维码已就绪" if qp else (
+                "NapCat 已启动但二维码尚未生成（可能已登录或启动中）" if running
+                else "未找到或未能启动 NapCat：可先运行 python setup_napcat.py 自动下载部署，或在 config.local.json 中设置 napcat_dir"
+            )
                 self._send_json({"ok": True, "running": running, "has_qrcode": bool(qp),
                                  "qrcode_url": "/api/qrcode.png" if qp else None,
                                  "webui_url": STATE.napcat_webui_info()["url"], "message": msg})
                 return
             try:
-                info, groups, friends = STATE.sync_directory()
+                prov = STATE.ensure_onebot_provisioned(hot_apply=True)
+                info, groups, friends = None, None, None
+                last_sync_err = None
+                for _attempt in range(4):
+                    try:
+                        info, groups, friends = STATE.sync_directory()
+                        last_sync_err = None
+                        break
+                    except Exception as se:
+                        last_sync_err = se
+                        time.sleep(0.8)
+                if last_sync_err is not None:
+                    raise last_sync_err
                 uin = str(info.get("user_id", ""))
                 if uin:
                     STATE.remember_uin(uin)
@@ -1822,6 +2096,7 @@ def main():
                 time.sleep(1.5)
                 r = STATE.try_quick_login(wait_sec=12)
                 if r.get("logged_in"):
+                    STATE.ensure_onebot_provisioned(hot_apply=True)
                     print("[fish-man] 已免扫码自动恢复上次 QQ 登录并同步通讯录。")
             except Exception:
                 pass

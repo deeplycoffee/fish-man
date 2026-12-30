@@ -194,12 +194,15 @@ INFO:     10.24.46.45:56478 - "GET /metrics HTTP/1.1" 200 OK
 |---|---|
 | 终端输入 `python ...tui.py` 没反应直接回 PowerShell | 用最新仓库代码；运行 `python -m py_compile tui.py` 检查语法；确认文件末尾有 `main()` 入口 |
 | 提示「启动本地桥接服务失败」 | 手动运行 `python server.py` 看报错；检查 8765 是否被其他程序占用：`netstat -ano | findstr :8765` |
-| 群消息能发不能收 | 1) 确认只有一个 `server.py` 在跑；2) 检查 `C:\NapCat\NodeShell\napcat\config\onebot11.json` 里 `httpClients` 是否包含 `http://127.0.0.1:8765/onebot` 且已启用；3) 改配置后需重启 NapCat |
+| 群消息能发不能收 | v0.5.0 起后端会自动写入并热对比 `onebot11.json`（含 `httpServers` 和上报回调 `httpClients`）。若刚登录还没生效，输一次 `/login` 触发同步+自适配；确认只有 1 个 `server.py` 在跑，可执行 `python tui.py --restart` |
+| 换了一台电脑/换了目录找不到 NapCat | 运行 `python setup_napcat.py` 自动装到项目内 `./NapCat/NodeShell`；若 NapCat 装在别处（如 `D:\NapCat`），后端会自动搜索常见盘符目录，也可在 `config.local.json` 里写 `{"napcat_dir": "D:\\你的路径"}` |
+| 8765 端口被其他软件占用 | 在 `config.local.json` 写 `{"listen_port": 18765}`，`tui.py` 和后端都会自动改用该端口，OneBot 上报回调也自动同步为新端口 |
+| 在另一台电脑上不想下载 118MB 包 | 若该电脑已装 Node.js，运行 `python setup_napcat.py --lite` 下载 34MB 精简包，后端会自动用系统 PATH 的 `node` 启动 |
 | Tab 里看不到群列表 | 先输 `/login` 确认显示“已登录”；未登录则 `/qr` 扫码。选择器里也可按 `Ctrl+R` 强制同步 |
 | Tab 里上下方向键乱入字符 / 卡死 | 请使用最新版 `tui.py`（已修复 ConPTY 扫描码读取：读到 `\xe0` 后直接读扫描码字符，不依赖 `kbhit`）。改代码后务必 `Ctrl+C` 重开 TUI |
 | 弹出额外的空终端窗口 | 旧版 NapCat 多进程 fork 导致。当前后端已在环境变量和 `.env` 双写 `NAPCAT_DISABLE_MULTI_PROCESS=1`；在任务管理器把残留的多个 `node.exe`（`C:\NapCat\NodeShell` 下的）结束后重启工具 |
 | 拉历史显示“消息undefined不存在” | NapCat 本地没有该群历史缓存；属降级保护，直接发新消息即可，或换有近期缓存的群 |
-| 修改了 `server.py` 或 `scenarios.py` 后界面没变化 | 需要重启后端：`server.py` 是独立后台进程，不会随 TUI 退出。在任务管理器结束命令行含 `server.py` 的 `python.exe` 后再运行 `tui.py` 会自动拉起新后端 |
+| 修改了 `server.py` 或 `scenarios.py` 后界面没变化 | 直接重开 `tui.py`（会自动按 `build_id` 指纹替换旧版后端），或执行 `python tui.py --restart` 强制重启后端 |
 
 ---
 

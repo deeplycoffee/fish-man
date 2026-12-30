@@ -13,7 +13,7 @@
 **English TL;DR:** `fish-man` disguises QQ group/direct chats (via NapCat OneBot 11) as realistic server terminal logs inside VS Code's integrated terminal. Chat bodies stay plain white (4-char nicknames) in the exact same log template as surrounding weighted logs (mostly plain/gray INFO & HTTP access logs, sparse yellow WARN, very rare red ERROR). Features a **Tab session picker** (pinning, activity-order sorting with timestamps, unread and @me badges), **SQLite local archive** (recalled messages keep their original text marked as recalled, full-text `/search`), **terminal-embedded QR login** with auto quick-login recovery, `/` command autocomplete, emoji & native QQ stickers, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Python](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-brightgreen.svg)
+![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-brightgreen.svg)
 ![VS Code](https://img.shields.io/badge/VS%20Code-integrated%20terminal%20TUI-blueviolet.svg)
 
 - **详细操作手册与排障**：[`docs/USAGE.md`](docs/USAGE.md)
@@ -60,6 +60,22 @@
 ---
 
 ## 🚀 快速开始（推荐：直接在 VS Code 下方终端运行）
+
+### 0. 全新电脑首次准备 NapCat（已装过 NapCat 可跳过）
+
+环境要求：**Windows 10/11 + Python 3.9 及以上**（纯标准库，无需 `pip install` 任何东西）。
+
+如果这台电脑还没有 NapCat，直接运行一键部署脚本（也可以在项目目录双击 `start-tui.bat` 前先跑一次它）：
+
+```bash
+python setup_napcat.py
+# 或者在运行 TUI 时加参数触发：python tui.py --setup-napcat
+```
+
+- 自动下载社区归档的自包含包 `NapCat.Shell.Windows.Node.zip`（自带 `node.exe`，无需安装 Node.js，也不注入你的官方 QQ）。
+- 默认解压到项目内便携目录 `./NapCat/NodeShell`（已加入 `.gitignore`），想装到别的盘用 `python setup_napcat.py --dir D:\Tools\NapCat`。
+- 自动写好禁用多进程的 `.env` 和 OneBot 11 网络配置，**不用再手动改 JSON**。已经装了 Node.js 想下 34MB 小体积精简包可加 `--lite`。
+- 如果这台机器**已经在别的目录装好了 NapCat**：直接跳过这步，后端会自动搜索识别（见下文「跨机器自动识别」）。
 
 ### 1. 启动 TUI
 
@@ -248,17 +264,29 @@ python tui.py
 2. 之后后端启动、TUI 启动、输入 `/qr` 都会优先调用 `SetQuickLogin` 免扫码恢复；`CheckLoginStatus` 确认在线后自动同步通讯录。
 3. 直到 QQ 登录凭证本身过期才需要重新扫码。
 
-### 换机器从零部署（纯 Node 自包含）
+### 换机器从零部署与跨机器自动适配（v0.5.0）
 
-1. 从 `XingYunStar/NapCatQQ` Releases（如 `v4.18.42`）下载 **`NapCat.Shell.Windows.Node.zip`**（自带 `node.exe`、`wrapper.node`、`QQNT.dll` 和 `napcat` 运行时）。
-2. 完整解压到**纯英文无空格路径**，如 `C:\NapCat\NodeShell`。
-3. 在 `napcat\config\onebot11.json` 中配置 `httpServers` 监听 `127.0.0.1:3000`、`httpClients` 上报 `http://127.0.0.1:8765/onebot`（参考 `config/onebot11.example.json`）。
-4. 在 `napcat\config\.env` 写入（也可以只靠后端环境变量）：
-   ```ini
-   NAPCAT_DISABLE_MULTI_PROCESS=1
-   NAPCAT_DISABLE_MULTIPROCESSING=1
-   ```
-5. `config.json` 中确认 `napcat_dir` 为 `<解压目录>\napcat`。直接用 TUI 输 `/qr` 扫码即可。
+换到另一台 Windows 机器，只需要三步：
+
+```bash
+python setup_napcat.py   # 若本机已装 NapCat 可跳过
+python tui.py            # 自动拉起后端与 NapCat
+# 进入后在终端输：/qr    # 扫码登录（或自动恢复上次账号）
+```
+
+程序为跨机器运行内置了以下自动适配（本机专属配置请放在已 gitignore 的 `config.local.json`，不要改 `config.json`）：
+
+1. **NapCat 目录自动识别顺序**（写死在 `config.json` 里的路径若在另一台电脑不存在，会自动跳过而不是报错）：
+   1. 环境变量 `FISH_MAN_NAPCAT_DIR` 或 `NAPCAT_DIR`；
+   2. `config.local.json`（或 `config.json`）中的 `napcat_dir`（支持写 NodeShell 根目录或 `napcat` 配置子目录，也支持相对路径）；
+   3. 项目内便携目录 `./NapCat/NodeShell`、`./NapCat`（推荐新机器用 `setup_napcat.py` 默认装到这里）；
+   4. 常见位置：`C:\NapCat\NodeShell`、`C:\NapCat`、`D:\NapCat\NodeShell`、`D:\NapCat`、`C:\NapCatQQ\NodeShell`。
+2. **运行时程序自适应**：自包含包用自带 `node.exe`；精简包或自定义目录若没有自带 `node.exe`，自动回退使用系统 PATH 中的 `node`。
+3. **OneBot 11 网络配置自动写入 + 热更新**（无需手动改 `onebot11.json`）：
+   - 自动把 HTTP 服务端（端口取自 `onebot_http_url`，默认 `3000`）和 HTTP 上报回调（`http://127.0.0.1:<listen_port>/onebot`）合并写入 `onebot11.json` **以及已存在的按账号配置 `onebot11_<QQ号>.json`**，保留你原有的其他 OneBot 配置（如 WebSocket 服务）不变。
+   - 同时自动写入 `napcat\config\.env` 禁用多进程，杜绝空终端窗口弹出。
+   - **热生效**：NapCat 已登录且 WebUI 在线时，通过 WebUI `/api/OB11Config/GetConfig` 对比当前网络配置，**只有存在差异才调用 `SetConfig` 热生效**，不会每次请求都重连断流；首次扫码登录成功后也会自动执行一次（带 4 次短重试同步通讯录），因此新机器扫完码立即可用，无需重启 NapCat。
+4. **自定义后端端口**：`config.local.json` 修改 `listen_port`（如 `8765` 被占用改成 `18765`）后，`tui.py` 会自动读取连接新端口，OneBot 上报回调地址也会同步指向新端口；`onebot_access_token` 若设置也会自动同步到 `httpServers`/`httpClients` 并在请求头携带。
 
 ---
 
@@ -286,7 +314,7 @@ python tui.py
 | `context_lines` | `true` | 是否在实时对话前后穿插真实日志 |
 | `fake_log_enabled` | `false` | 是否默认开启空闲背景流（平时不刷屏，建议保持 `false`） |
 | `show_self_sent` | `true` | 自己是否发言回显在终端 |
-| `napcat_dir` | `C:\NapCat\NodeShell\napcat` | NapCat 配置目录 |
+| `napcat_dir` | `""`（自动识别） | NapCat 目录（可写 NodeShell 根目录或 `napcat` 配置目录；本机自定义建议写到 `config.local.json`） |
 | `auto_login_on_start` | `true` | 后端启动时自动免扫码恢复上次账号 |
 
 ## ✅ 测试与持续集成
