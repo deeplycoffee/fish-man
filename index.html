@@ -150,6 +150,42 @@
   }
 
   function renderChatMessage(m, forceScroll) {
+    if (m.is_self && !cfg.show_self_sent) return;
+    addLine((m.text || ""), forceScroll);
+  }
+
+  function renderKindLines(lines, forceScroll) {
+    for (const ln of lines) {
+      if (ln.kind === "plain") addLine(ln.text, forceScroll);
+      else addLine([{ cls: KIND_CLS[ln.kind] || "", text: ln.text }], forceScroll);
+    }
+  }
+
+  function renderMessageLines(m, forceScroll) {
+    if (m.is_self && !cfg.show_self_sent) return;
+    if (m.lines && m.lines.length) {
+      for (const ln of m.lines) {
+        if (ln.kind === "plain") addLine(ln.text, forceScroll);
+        else addLine([{ cls: KIND_CLS[ln.kind] || "", text: ln.text }], forceScroll);
+      }
+    } else {
+      renderChatMessage(m, forceScroll);
+    }
+  }
+
+  function headerLines() {
+    addLine([{ cls: "dim", text: "============================= test session starts =============================" }]);
+    addLine("platform win32 -- Python 3.12.4, pytest-8.2.2, pluggy-1.5.0");
+    addLine("plugins: anyio-4.4.0, asyncio-0.23.7, cov-5.0.0");
+    addLine([{ cls: "dim", text: "collected 48 items" }]);
+  }
+
+  function sessionFakePath(idx) {
+    const s = sessions.find(x => x.index === idx);
+    return s ? s.fake_path : "tests/test_smoke.py";
+  }
+
+  function renderChatMessage(m, forceScroll) {
     const isSelf = m.is_self && cfg.show_self_sent;
     const isSelfOff = m.is_self && !cfg.show_self_sent;
     if (isSelfOff) return;

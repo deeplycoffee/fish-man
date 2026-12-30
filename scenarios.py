@@ -208,6 +208,7 @@ class ScenarioEngine:
 
     # ---------------- 聊天消息的场景化嵌入 ----------------
     def format_chat(self, m):
+        # 聊天内容统一使用普通前景色（plain = 终端默认白字，无彩色），背景假日志保留彩色
         mod = m["module"]
         text = m["text"]
         ts_ = m.get("time") or ts()
@@ -217,39 +218,27 @@ class ScenarioEngine:
         if scen == "sql":
             rid = random.randint(10000, 99999)
             prefix = f"{ts_} [ROW ] " + ("[me] " if is_self else "")
-            return [
-                L("plain" if is_self else "cyan", f'{prefix}{{ "id": {rid}, "src": "{mod}", "remark": {json_str(text)}, "code": 200 }}'),
-            ]
+            return [L("plain", f'{prefix}{{ "id": {rid}, "src": "{mod}", "remark": {json_str(text)}, "code": 200 }}')]
 
         if scen == "download":
             pct = min(99, random.randint(35, 96))
             safe = text.replace('"', "'")
             tag = f"{mod}: {safe}" if not is_self else f"me: {safe}"
-            return [
-                L("plain", f"{ts_} [DL  ] worker={mod:<12} pct={pct}% | note={tag}"),
-            ]
+            return [L("plain", f"{ts_} [DL  ] worker={mod:<12} pct={pct}% | note={tag}")]
 
         if scen == "error":
-            level = "yellow" if not is_self else "plain"
             tag = "req_out" if is_self else "upstream"
             body = text.replace('"', "'")
-            return [
-                L(level, f'{ts_} [{"WARN" if not is_self else "INFO"}] [http.middleware] request payload from={tag} src={mod} body="{body}"'),
-            ]
+            lv = "INFO" if is_self else "WARN"
+            return [L("plain", f'{ts_} [{lv}] [http.middleware] request payload from={tag} src={mod} body="{body}"')]
 
         if scen == "vite":
-            direction = "→" if is_self else "←"
-            kind = "green" if is_self else "cyan"
-            return [
-                L(kind, f'{ts_} [vite] [ws:5173] {direction} custom frame from={mod} data="{text.replace(chr(34), chr(39))}" len={len(text)*3}'),
-            ]
+            direction = "->" if is_self else "<-"
+            return [L("plain", f'{ts_} [vite] [ws:5173] {direction} custom frame from={mod} data="{text.replace(chr(34), chr(39))}" len={len(text)*3}')]
 
-        # pytest 场景：经典日志行
         lv = "DEBUG" if is_self else "INFO"
         prefix = ">> " if is_self else ""
-        return [
-            L("plain" if is_self else "green", f"{ts_} [{lv}] [{mod}] {prefix}{text}"),
-        ]
+        return [L("plain", f"{ts_} [{lv}] [{mod}] {prefix}{text}")]
 
 
 def json_str(s):
