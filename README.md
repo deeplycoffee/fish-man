@@ -19,15 +19,19 @@
 
 ![VS Code 实机运行效果](docs/screenshot-real-vscode.png)
 
-**2. 默认 `/scene log` 同模板日志流（聊天行与日志同格式，按频次加权 5 色，聊天纯白）**
+**2. 实机双向聊天（群友发言按昵称前四字白字嵌入日志、自己发言 `from="我"`，混在 HTTP / Redis / 定时任务日志之间）**
+
+![实机双向聊天效果](docs/screenshot-real-chat.png)
+
+**3. 默认 `/scene log` 同模板日志流（聊天行与日志同格式，按频次加权 5 色，聊天纯白）**
 
 ![日志流场景](docs/screenshot-sql.png)
 
-**3. Tab 会话管理器（置顶在前、其余按最近活跃时间排序，未读黄色高亮显示预览）**
+**4. Tab 会话管理器（置顶在前、其余按最近活跃时间排序，未读黄色高亮显示预览）**
 
 ![会话与登录管理](docs/screenshot-manager.png)
 
-**4. 本地历史存档搜索 + emoji 支持 + `/status` 健康自检**
+**5. 本地历史存档搜索 + emoji 支持 + `/status` 健康自检**
 
 ![历史搜索与自检](docs/screenshot-download.png)
 
