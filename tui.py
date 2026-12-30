@@ -238,13 +238,15 @@ class TerminalUI:
         with self.lock:
             self.cols, self.rows = self.size()
             top = self.region_top()
-            sys.stdout.write(f"\x1b[r\x1b[2J\x1b[H\x1b[1;{top}r")
-            sys.stdout.write(f"\x1b[{top};1H")
-            for item in lines:
+            out = [f"\x1b[r\x1b[2J\x1b[H\x1b[1;{top}r"]
+            max_show = max(1, top - 1)
+            for idx, item in enumerate(lines[:max_show]):
                 kind, txt = (item if isinstance(item, dict) else {"kind": "plain", "text": item}).values()
                 txt = clip_w(str(txt).replace("\n", " "), max(10, self.cols - 2))
-                sys.stdout.write(f"\x1b[{self.region_top()};1H\x1b[K" + ANSI.get(kind, "") + txt + RESET + "\n")
-                sys.stdout.write(f"\x1b[{self.region_top()};1H")
+                row = idx + 1
+                out.append(f"\x1b[{row};1H\x1b[K" + ANSI.get(kind, "") + txt + RESET)
+            out.append(f"\x1b[{top};1H")
+            sys.stdout.write("".join(out))
             sys.stdout.flush()
             self.draw_bottom(force=True)
 
@@ -1158,3 +1160,7 @@ def ensure_backend(base_url):
             return True
     return False
 
+
+
+if __name__ == "__main__":
+    main()

@@ -541,27 +541,15 @@ class BridgeState:
             raise RuntimeError(f"WebUI API HTTP {e.code}")
 
     def ensure_napcat_running(self, wait_sec=20):
-        info = self.napcat_webui_info()
-        if info["reachable"]:
+        if self.napcat_webui_info()["reachable"]:
             return True
-        node_dir = os.path.dirname(os.path.dirname(self.cfg.get("napcat_dir", r"C://NapCat//NodeShell//napcat").rstrip("/\\")))
+        napcat_cfg_dir = os.path.normpath(self.cfg.get("napcat_dir") or r"C://NapCat//NodeShell//napcat")
+        node_dir = os.path.dirname(napcat_cfg_dir)
+        if not os.path.exists(os.path.join(node_dir, "index.js")):
+            node_dir = r"C://NapCat//NodeShell"
         node_exe = os.path.join(node_dir, "node.exe")
         index_js = os.path.join(node_dir, "index.js")
         if not os.path.exists(node_exe) or not os.path.exists(index_js):
-            bat = self.cfg.get("napcat_bat", r"C://NapCat//start-napcat.bat")
-            if bat and os.path.exists(bat):
-                try:
-                    flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-                    logf = open(r"C://NapCat//napcat.log", "ab")
-                    subprocess.Popen(["cmd", "/c", bat], cwd=os.path.dirname(bat), creationflags=flags,
-                                     stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
-                except Exception:
-                    pass
-            deadline = time.time() + wait_sec
-            while time.time() < deadline:
-                if self.napcat_webui_info()["reachable"]:
-                    return True
-                time.sleep(0.5)
             return False
         try:
             flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
