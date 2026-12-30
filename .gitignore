@@ -6,3 +6,6 @@ _shot.js
 *.zip
 .DS_Store
 Thumbs.db
+
+server.log
+*.log

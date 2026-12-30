@@ -389,7 +389,7 @@ class TerminalUI:
         self.mode = "qr"
         self.qr_refresh_requested = True
         self.qr_fetched_at = 0.0
-        self.qr_status_text = "正在请求全新二维码（首次需确认 NapCat 运行，约 2~5 秒）..."
+        self.qr_status_text = "正在连接本地后端，准备生成二维码（首次启动 NapCat 约需 5~10 秒）..."
         sys.stdout.write("\x1b[r\x1b[2J\x1b[H\x1b[?25l")
         sys.stdout.flush()
         self.draw_qr_screen()
@@ -432,7 +432,13 @@ class TerminalUI:
         self.draw_bottom(force=True)
 
     def _load_qr_matrix(self):
-        r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": False, "refresh": True}, timeout=45)
+        with self.lock:
+            self.qr_status_text = "正在检查 NapCat 进程（未运行会自动拉起，约 4~10 秒）..."
+            self.draw_qr_screen()
+        r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": False, "refresh": True}, timeout=35)
+        with self.lock:
+            self.qr_status_text = "已拿到响应，正在解码二维码矩阵..."
+            self.draw_qr_screen()
         if r.get("logged_in"):
             return ("logged_in", r)
         if not r.get("qrcode_url"):
@@ -1076,27 +1082,29 @@ def main():
 
 
 def ensure_backend(base_url):
-    try:
-        urllib.request.urlopen(base_url + "/api/health", timeout=1.5).read()
+    def ok():
+        try:
+            with LOCAL_OPENER.open(base_url + "/api/health", timeout=1.5) as r:
+                return json.loads(r.read().decode("utf-8")).get("ok", False)
+        except Exception:
+            return False
+    if ok():
         return True
-    except Exception:
-        pass
     if not IS_WIN:
         return False
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    import subprocess as sp
-    sp.Popen([sys.executable, os.path.join(BASE_DIR, "server.py")],
-             cwd=BASE_DIR, creationflags=creationflags,
-             stdout=sp.DEVNULL, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
+    # 完全脱离当前终端控制台启动，避免 Ctrl+C 或父进程退出连带杀掉后端
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    log_path = os.path.join(BASE_DIR, "server.log")
+    try:
+        logf = open(log_path, "ab")
+        subprocess.Popen([sys.executable, os.path.join(BASE_DIR, "server.py")],
+                         cwd=BASE_DIR, creationflags=flags,
+                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
+    except Exception:
+        return False
     for _ in range(30):
         time.sleep(0.3)
-        try:
-            urllib.request.urlopen(base_url + "/api/health", timeout=1).read()
+        if ok():
             return True
-        except Exception:
-            continue
     return False
 
-
-if __name__ == "__main__":
-    main()

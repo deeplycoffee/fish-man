@@ -414,22 +414,41 @@ class BridgeState:
             self._webui_cred = ""
             raise RuntimeError(f"WebUI API HTTP {e.code}")
 
-    def ensure_napcat_running(self, wait_sec=25):
+    def ensure_napcat_running(self, wait_sec=20):
         info = self.napcat_webui_info()
         if info["reachable"]:
             return True
-        bat = self.cfg.get("napcat_bat", "")
-        if not bat or not os.path.exists(bat):
+        node_dir = os.path.dirname(os.path.dirname(self.cfg.get("napcat_dir", r"C://NapCat//NodeShell//napcat").rstrip("/\\")))
+        node_exe = os.path.join(node_dir, "node.exe")
+        index_js = os.path.join(node_dir, "index.js")
+        if not os.path.exists(node_exe) or not os.path.exists(index_js):
+            bat = self.cfg.get("napcat_bat", r"C://NapCat//start-napcat.bat")
+            if bat and os.path.exists(bat):
+                try:
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                    logf = open(r"C://NapCat//napcat.log", "ab")
+                    subprocess.Popen(["cmd", "/c", bat], cwd=os.path.dirname(bat), creationflags=flags,
+                                     stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
+                except Exception:
+                    pass
+            deadline = time.time() + wait_sec
+            while time.time() < deadline:
+                if self.napcat_webui_info()["reachable"]:
+                    return True
+                time.sleep(0.5)
             return False
         try:
-            subprocess.Popen(["cmd", "/c", "start", "NapCat-Login", bat])
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            logf = open(os.path.join(node_dir, "napcat.log"), "ab")
+            subprocess.Popen([node_exe, index_js], cwd=node_dir, creationflags=flags,
+                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
         except Exception:
             return False
         deadline = time.time() + wait_sec
         while time.time() < deadline:
             if self.napcat_webui_info()["reachable"]:
                 return True
-            time.sleep(1.0)
+            time.sleep(0.5)
         return False
 
     def sync_directory(self):
@@ -740,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/login":
             action = body.get("action", "login")
             if action == "open_webui":
-                running = STATE.ensure_napcat_running(25)
+                running = STATE.ensure_napcat_running(15)
                 url = STATE.napcat_webui_info()["url"] if running else STATE.cfg.get("napcat_webui_url", "http://127.0.0.1:6099/webui")
                 if running and body.get("open_browser", True):
                     try:
@@ -753,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "running": running, "webui_url": url})
                 return
             if action == "start":
-                running = STATE.ensure_napcat_running(25)
+                running = STATE.ensure_napcat_running(15)
                 self._send_json({"ok": True, "running": running, "webui_url": STATE.napcat_webui_info()["url"]})
                 return
             if action == "status":
@@ -784,7 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                             return
                     except Exception:
                         pass
-                running = STATE.ensure_napcat_running(25)
+                running = STATE.ensure_napcat_running(15)
                 refreshed = False
                 if running and body.get("refresh", True):
                     try:
@@ -792,8 +811,8 @@ class Handler(BaseHTTPRequestHandler):
                         refreshed = (rj or {}).get("code") == 0
                     except Exception:
                         refreshed = False
-                    time.sleep(1.0)
-                deadline = time.time() + 10
+                    time.sleep(0.8)
+                deadline = time.time() + 5
                 qp = STATE.qr_image_path()
                 while running and not qp and time.time() < deadline:
                     time.sleep(1.0)
