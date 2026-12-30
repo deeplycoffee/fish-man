@@ -66,7 +66,7 @@ VT_KEY_MAP = {
 
 FAKE_HELP = [
     "[help] 直接打字 + 回车 = 发消息；本地指令：",
-    "  Tab 或 /ls   会话管理器（未读优先排序并显示未读数/预览；↑↓/Tab 移动、打字搜群名、回车进入、Ctrl+R 同步）",
+    "  Tab 或 /ls   会话管理器（按最近活跃排序，未读行黄色高亮显示未读数/预览；↑↓移动、打字搜群、回车进入）",
     "  /login       检查登录并同步群列表与好友列表；/webui 打开 NapCat 扫码登录页",
     "  /g 关键词 消息  用群名关键词切群发消息（如 /g 摸鱼 今晚走吗），也支持群号；/p 关键词 消息 私聊",
     "  Esc          老板警戒态（假 CMD 伪装，敲命令只回假结果；输 exit 或暗号 moyu 或 Ctrl+\\ 返回聊天）",
@@ -372,8 +372,8 @@ class TerminalUI:
             if ("private", u["id"]) not in seen_keys:
                 items.append({"kind": "private", "label": u["name"], "sub": "好友", "id": u["id"], "index": None, "unread": 0, "preview": "", "last_ts": 0})
 
-        # 未读优先：有未读的排最前（未读数多者优先，同数按最新消息时间），其余保持原顺序
-        items.sort(key=lambda it: (0 if it.get("unread", 0) > 0 else 1, -(it.get("unread") or 0), -(it.get("last_ts") or 0)))
+        # 按活跃顺序：最后一条消息时间最新（最近活跃）的排最前，时间相同未读多的在前
+        items.sort(key=lambda it: (-(it.get("last_ts") or 0), -(it.get("unread") or 0)))
         filtered = [it for it in items if (not kw) or (kw in str(it["label"]).lower()) or (kw in str(it.get("preview", "")).lower())]
         self.picker_items = filtered[:200]
         self._picker_last_filter = self.picker_filter
@@ -406,7 +406,7 @@ class TerminalUI:
 
             # 第 2 行：筛选条件与统计
             unread_total = sum(1 for it in self.picker_items if it.get("unread"))
-            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（未读优先）", max_w)
+            stat = clip_w(f"筛选: {self.picker_filter or '(无)'}    匹配 {len(self.picker_items)} 项    未读会话 {unread_total} 个（按活跃排序）", max_w)
             out.append("\x1b[2;1H\x1b[90m" + stat + RESET + "\x1b[K")
 
             # 列表区：第 3 行到倒数第 2 行

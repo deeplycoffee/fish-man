@@ -131,6 +131,7 @@ class BridgeState:
         self.last_uin = self._load_last_uin()
         self.unread_counts = {}   # session_index -> 未读消息数
         self.last_msgs = {}       # session_index -> 最近一条消息摘要
+        self._last_rc_sync = 0.0
         self._last_autologin_push = ""
         self.ambient_running = False
         self.ambient_thread = None
@@ -140,6 +141,7 @@ class BridgeState:
             tid = int(item.get("id", 0))
             if tid:
                 self._ensure_session_locked(t, tid)
+        self._load_session_state()
 
     def _ensure_session_locked(self, stype, sid):
         sid = int(sid)
@@ -248,8 +250,89 @@ class BridgeState:
             }
             if not is_self:
                 self.unread_counts[idx] = self.unread_counts.get(idx, 0) + 1
+            self._save_session_state_locked()
             last_seq = self.seq
         return item, last_seq
+
+    def _session_state_path(self):
+        return os.path.join(BASE_DIR, "session_state.json")
+
+    def _load_session_state(self):
+        """启动时恢复各会话最近活跃时间/摘要（按 type:id 存，避免 session_index 重排错位）。"""
+        try:
+            with open(self._session_state_path(), "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict):
+                return
+            for s in self.sessions:
+                lm = saved.get(f"{s['type']}:{s['id']}")
+                if isinstance(lm, dict) and lm.get("ts"):
+                    self.last_msgs[s["index"]] = lm
+        except Exception:
+            pass
+
+    def _save_session_state_locked(self):
+        try:
+            by_key = {}
+            for s in self.sessions:
+                lm = self.last_msgs.get(s["index"])
+                if lm:
+                    by_key[f"{s['type']}:{s['id']}"] = lm
+            tmp = self._session_state_path() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(by_key, f, ensure_ascii=False)
+            os.replace(tmp, self._session_state_path())
+        except Exception:
+            pass
+
+    def sync_recent_contacts(self, timeout=4):
+        """调用 NapCat /get_recent_contact 拉取 QQ 真实最近会话列表，刷新各会话 last_ts 用于活跃排序。"""
+        now = time.time()
+        if now - getattr(self, "_last_rc_sync", 0.0) < 2.0:
+            return
+        self._last_rc_sync = now
+        j = self.call_onebot("/get_recent_contact", {}, timeout=timeout)
+        items = (j or {}).get("data") or []
+        if not isinstance(items, list):
+            return
+        with self.lock:
+            changed = False
+            for it in items:
+                try:
+                    if not isinstance(it, dict):
+                        continue
+                    lm0 = it.get("lastestMsg") or {}
+                    if not isinstance(lm0, dict):
+                        lm0 = {}
+                    if it.get("chatType") == 2 or lm0.get("message_type") == "group":
+                        stype = "group"
+                        sid = int(it.get("peerUin") or lm0.get("group_id") or 0)
+                    else:
+                        stype = "private"
+                        sid = int(it.get("peerUin") or lm0.get("user_id") or 0)
+                    if not sid:
+                        continue
+                    ts = float(it.get("msgTime") or lm0.get("time") or 0)
+                    idx = self._ensure_session_locked(stype, sid)
+                    prev = self.last_msgs.get(idx)
+                    if prev and prev.get("ts", 0) >= ts:
+                        continue
+                    text, _img = self.extract_text(lm0) if lm0 else ("", "")
+                    sender = it.get("sendMemberName") or it.get("sendNickName") or (lm0.get("sender", {}) or {}).get("nickname", "")
+                    sender = str(sender or "")[:6]
+                    self.last_msgs[idx] = {
+                        "sender": sender,
+                        "text": (text or "").replace("\n", " ")[:40],
+                        "time": time.strftime("%H:%M:%S", time.localtime(ts)) if ts else "",
+                        "ts": ts,
+                    }
+                    changed = True
+                except Exception:
+                    continue
+            if changed:
+                # 新从 QQ 最近会话带进来的群/好友若还没标题，补一次已有通讯录标题
+                self.refresh_titles_locked()
+                self._save_session_state_locked()
 
     def push_ambient(self, lines):
         with self.lock:
@@ -1000,6 +1083,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/directory":
+            try:
+                STATE.sync_recent_contacts(timeout=4)
+            except Exception:
+                pass
             q = qs.get("q", [""])[0]
             kind = qs.get("kind", ["all"])[0]
             gs, fs = STATE.directory_snapshot(q, kind)
