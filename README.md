@@ -20,7 +20,7 @@
 2. 在 VS Code 底部「终端」面板右上角点 **`+` 新建一个终端**（不会打断你正在跑的 `npm run dev`）。
 3. 运行：
    ```bash
-   python C:\path\to\pytest-moyu\tui.py
+   python "C:\code\work\龙舌兰日落\fish-man\tui.py"
    ```
    （或者在项目目录双击 `start-tui.bat`）
 4. 程序启动后自动使用你当前终端的路径作为提示符（例如 `PS C:\code\work\DCR\frontend>`），若后端 `server.py` 没启动会自动用无窗口方式静默拉起。退出按 `Ctrl+C`，退出后终端留一屏干净的 `48 passed` 摘要。
