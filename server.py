@@ -84,7 +84,7 @@ def load_config():
 class BridgeState:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.messages = deque(maxlen=int(cfg["max_messages"]))
         self.seq = 0
         self.sessions = []  # [{index, type, id, fake_path}]
@@ -565,13 +565,13 @@ class BridgeState:
             time.sleep(0.5)
         return False
 
-    def sync_directory(self):
-        info_j = self.call_onebot("/get_login_info", {})
+    def sync_directory(self, timeout=10):
+        info_j = self.call_onebot("/get_login_info", {}, timeout=timeout)
         info = info_j.get("data") if isinstance(info_j, dict) else {}
         if not info or not info.get("user_id"):
             raise RuntimeError("NapCat 尚未登录 QQ（请先扫码登录）")
-        groups_j = self.call_onebot("/get_group_list", {})
-        friends_j = self.call_onebot("/get_friend_list", {})
+        groups_j = self.call_onebot("/get_group_list", {}, timeout=timeout)
+        friends_j = self.call_onebot("/get_friend_list", {}, timeout=timeout)
         groups = groups_j.get("data") or []
         friends = friends_j.get("data") or []
         with self.lock:
@@ -586,14 +586,17 @@ class BridgeState:
         with self.lock:
             groups = list(self.groups)
             friends = list(self.friends)
-        if not groups and not friends and self.login_info:
-            try:
-                self.sync_directory()
-                with self.lock:
-                    groups = list(self.groups)
-                    friends = list(self.friends)
-            except Exception:
-                pass
+        # 如果未同步过但本地已登录，后台线程异步同步一次，GET 请求立即返回缓存不阻塞
+        if not groups and not friends and not getattr(self, "_dir_syncing", False):
+            self._dir_syncing = True
+            def _bg_sync():
+                try:
+                    self.sync_directory(timeout=6)
+                except Exception:
+                    pass
+                finally:
+                    self._dir_syncing = False
+            threading.Thread(target=_bg_sync, daemon=True).start()
 
         def match_g(g):
             txt = f"{g.get('group_name', '')} {g.get('group_id', '')}".lower()
@@ -620,7 +623,7 @@ class BridgeState:
         idx = self.ensure_session(stype, best["id"])
         return idx, best["name"], len(lst)
 
-    def call_onebot(self, endpoint, payload):
+    def call_onebot(self, endpoint, payload, timeout=6):
         base = self.cfg["onebot_http_url"].rstrip("/")
         url = base + endpoint
         data = json.dumps(payload).encode("utf-8")
@@ -630,7 +633,7 @@ class BridgeState:
             headers["Authorization"] = "Bearer " + token
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with LOCAL_OPENER.open(req, timeout=10) as resp:
+            with LOCAL_OPENER.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except urllib.error.URLError as e:
             raise RuntimeError(f"无法连接 NapCat HTTP 服务端 ({base})：{e}")
@@ -846,8 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             idx = STATE.ensure_session(stype, sid)
             s = STATE.get_session(idx)
-            with STATE.lock:
-                pub = [x for x in STATE.public_sessions() if x["index"] == idx][0]
+            pub = [x for x in STATE.public_sessions() if x["index"] == idx][0]
             self._send_json({
                 "ok": True,
                 "session_index": idx,

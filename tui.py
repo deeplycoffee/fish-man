@@ -268,9 +268,10 @@ class TerminalUI:
     # ---------- 全屏会话管理器 ----------
     def open_picker(self):
         try:
-            d = self.http_get("/api/directory", timeout=6)
+            d = self.http_get("/api/directory", timeout=3)
             groups = d.get("groups", [])
             friends = d.get("friends", [])
+            self.sessions = d.get("sessions", self.sessions)
         except Exception:
             groups, friends = [], []
         self.picker_groups = groups
@@ -308,7 +309,7 @@ class TerminalUI:
         with self.lock:
             cols, rows = self.size()
             sys.stdout.write(f"\x1b[r\x1b[2J\x1b[H")
-            head = f"[会话管理] 输入筛选 | ↑↓ 移动 | 回车进入 | Ctrl+R 登录同步 | Esc/Tab 关闭    筛选: {self.picker_filter}"
+            head = f"[会话管理] 输入筛选 | ↑↓/Tab 移动 | 回车进入 | Ctrl+R 同步 | Esc 关闭    筛选: {self.picker_filter}"
             sys.stdout.write("\x1b[97m" + head[:cols-1] + RESET + "\r\n")
             sys.stdout.write("\x1b[90m" + "-" * min(cols - 1, 100) + RESET + "\r\n")
             max_rows = max(3, rows - 4)
@@ -335,13 +336,19 @@ class TerminalUI:
         # 必须在锁内调用
         if ch in ("\x00", "\xe0"):
             sc = msvcrt.getwch()
-            if sc == "72":
+            if sc == "72" or sc == "\x0f":  # Up arrow or Shift+Tab
                 self.picker_sel = max(0, self.picker_sel - 1)
-            elif sc == "80":
+            elif sc == "80":  # Down arrow
                 self.picker_sel = min(max(0, len(self.picker_items) - 1), self.picker_sel + 1)
             self.draw_picker()
             return
-        if ch == "\x1b" or ch == "\t":
+        if ch == "\t":
+            # 在会话列表内 Tab 向下循环移动选中项
+            if self.picker_items:
+                self.picker_sel = (self.picker_sel + 1) % len(self.picker_items)
+            self.draw_picker()
+            return
+        if ch == "\x1b":
             self.close_picker()
             return
         if ch == "\x03":
