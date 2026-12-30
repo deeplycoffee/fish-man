@@ -53,7 +53,32 @@ FAKE_TEST_FILES = [
     "tests/test_inventory.py", "tests/test_settlement.py", "tests/test_sms_notify.py",
 ]
 
-CQ_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,[^\]]*)?\]")
+CQ_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)((?:,[^\]]*)?)\]")
+
+
+def clean_cq_text(raw):
+    """兜底清洗 raw_message 字符串里的 CQ 码（face 转 emoji，其余转占位符），并做 HTML 实体反转义。"""
+    import html
+    raw = str(raw or "")
+    if not raw:
+        return ""
+
+    def _repl(m):
+        t = m.group(1)
+        tail = m.group(2) or ""
+        if t in ("face", "emoji"):
+            mi = re.search(r"(?:^|,)id=([^,\]]+)", tail)
+            return qq_face_emoji(mi.group(1)) if mi else "[表情]"
+        if t == "reply":
+            return ""
+        return {
+            "image": "[图片]", "record": "[语音]", "video": "[视频]",
+            "file": "[文件]", "mface": "[表情包]", "at": "@user",
+        }.get(t, "[msg]")
+
+    out = CQ_RE.sub(_repl, raw)
+    out = html.unescape(out)
+    return re.sub(r"\s*\n+\s*", " / ", out).strip()
 
 
 def load_config():
@@ -761,29 +786,30 @@ class BridgeState:
         msgs = data.get("messages") or []
         self_uin = str(self.login_info.get("user_id") or self.last_uin or "")
         out_lines = []
-        # 历史拉取同样用多颜色、多长度、多类型代码片段稀释，避免连续白字扎堆
+        # 历史拉取同样用加权真实日志稀释，避免连续白字扎堆
         out_lines.extend(self.engine.code_filler(1, 3))
         chat_count = 0
         for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            sender = m.get("sender") or {}
-            if not isinstance(sender, dict):
-                sender = {}
-            nick = str(sender.get("card") or sender.get("nickname") or "").strip()
-            sender_name = nick[:4] if nick else str(m.get("user_id", ""))[-4:]
             try:
-                ts_sec = int(m.get("time") or time.time())
-                tstr = time.strftime("%H:%M:%S", time.localtime(ts_sec))
-            except Exception:
-                tstr = time.strftime("%H:%M:%S")
-            try:
+                if not isinstance(m, dict):
+                    continue
+                sender = m.get("sender") or {}
+                if not isinstance(sender, dict):
+                    sender = {}
+                nick = str(sender.get("card") or sender.get("nickname") or "").strip()
+                sender_name = nick[:4] if nick else str(m.get("user_id", ""))[-4:]
+                try:
+                    ts_sec = int(m.get("time") or time.time())
+                    tstr = time.strftime("%H:%M:%S", time.localtime(ts_sec))
+                except Exception:
+                    ts_sec = int(time.time())
+                    tstr = time.strftime("%H:%M:%S")
                 text, _img = self.extract_text(m)
+                if not text:
+                    text = clean_cq_text(str(m.get("raw_message") or ""))
+                if not text:
+                    continue
             except Exception:
-                continue
-            if not text:
-                text = clean_cq_text(str(m.get("raw_message") or ""))
-            if not text:
                 continue
             is_self = bool(self_uin and str(m.get("user_id")) == self_uin)
             item = {
