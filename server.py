@@ -30,6 +30,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from scenarios import ScenarioEngine, SCENARIOS, SCENARIO_LABELS
+from emojis import qq_face_emoji, resolve_face_token, merge_surrogates
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -309,6 +310,12 @@ class BridgeState:
                     d = {"text": str(d)}
                 if t == "text":
                     parts.append(str(d.get("text", "")))
+                elif t in ("face", "emoji"):
+                    fid = d.get("id", "")
+                    parts.append(qq_face_emoji(fid))
+                elif t == "mface":
+                    summary = str(d.get("summary") or "").strip()
+                    parts.append(f"[{summary[:12]}]" if summary else "[表情包]")
                 elif t == "image":
                     parts.append("[图片]")
                     if d.get("url"):
@@ -336,15 +343,21 @@ class BridgeState:
                 raw = msg
             def repl(m):
                 mm = m.group(1)
+                tail = m.group(2) or ""
+                if mm in ("face", "emoji"):
+                    mi = re.search(r"(?:^|,)id=([^,\]]+)", tail)
+                    return qq_face_emoji(mi.group(1)) if mi else "[表情]"
+                if mm == "mface":
+                    return "[表情包]"
                 return {
-                    "image": "[图片]", "face": "[表情]", "record": "[语音]",
+                    "image": "[图片]", "record": "[语音]",
                     "video": "[视频]", "file": "[文件]", "at": "@user",
                 }.get(mm, "[msg]")
             if "image" in raw and "[CQ:" in raw:
                 m = re.search(r"\[CQ:image,[^\]]*url=([^,\]]+)", raw)
                 if m:
                     img_url = m.group(1)
-            parts.append(re.sub(r"\[CQ:([a-zA-Z0-9_]+)(?:,[^\]]*)?\]", repl, raw))
+            parts.append(re.sub(r"\[CQ:([a-zA-Z0-9_]+)((?:,[^\]]*)?)\]", repl, raw))
         text = "".join(parts)
         text = re.sub(r"\s*\n+\s*", " / ", text).strip()
         return text, img_url
@@ -688,18 +701,29 @@ class BridgeState:
             raise RuntimeError(f"NapCat 发送失败 retcode={j.get('retcode')} {j.get('wording', '')}")
         return j
 
-    def send_message(self, stype, sid, text):
+    def send_message(self, stype, sid, text, faces=None):
         sid = int(sid)
         if not sid:
             raise RuntimeError("目标号码/群号无效")
-        segs = [{"type": "text", "data": {"text": text}}]
+        text = merge_surrogates(text or "")
+        face_ids = []
+        for f in (faces or []):
+            rf = f if isinstance(f, int) else resolve_face_token(f)
+            if rf is not None:
+                face_ids.append(int(rf))
+        segs = [{"type": "face", "data": {"id": str(fid)}} for fid in face_ids]
+        if text:
+            segs.append({"type": "text", "data": {"text": text}})
+        if not segs:
+            raise RuntimeError("empty message")
         if stype == "group":
             self.call_onebot("/send_group_msg", {"group_id": sid, "message": segs})
         else:
             self.call_onebot("/send_private_msg", {"user_id": sid, "message": segs})
+        echo_text = ("".join(qq_face_emoji(f) for f in face_ids) + text).strip()
         with self.lock:
-            self.recent_sent.append((text, time.time()))
-        self.push_message(stype, sid, sid, "", text, is_self=True)
+            self.recent_sent.append((echo_text, time.time()))
+        self.push_message(stype, sid, sid, "", echo_text, is_self=True)
 
     def get_history(self, session_index, count=15):
         """按 session_index 拉取对应群/好友最近聊天记录并渲染为场景行。"""
@@ -1135,8 +1159,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/send":
-            text = str(body.get("text", "")).strip()
-            if not text:
+            text = merge_surrogates(str(body.get("text", ""))).strip()
+            faces_in = body.get("faces") if isinstance(body.get("faces"), list) else []
+            faces_resolved = []
+            for f in faces_in:
+                rf = f if isinstance(f, int) else resolve_face_token(f)
+                if rf is not None:
+                    faces_resolved.append(rf)
+            if not text and not faces_resolved:
                 self._send_json({"ok": False, "error": "empty text"}, 400)
                 return
 
@@ -1162,7 +1192,8 @@ class Handler(BaseHTTPRequestHandler):
 
             # 演示会话不发 NapCat，直接本地回显并模拟一条回复
             if stype == "demo":
-                STATE.push_message("demo", int(sid), int(sid), "", text, is_self=True)
+                demo_echo = ("".join(qq_face_emoji(f) for f in faces_resolved) + text).strip()
+                STATE.push_message("demo", int(sid), int(sid), "", demo_echo, is_self=True)
                 if STATE.demo_running:
                     demo_sid = int(sid)
 
@@ -1178,7 +1209,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             try:
-                STATE.send_message(stype, sid, text)
+                STATE.send_message(stype, sid, text, faces=faces_resolved)
                 self._send_json({"ok": True, "session_index": session_index})
             except Exception as e:
                 self._send_json({"ok": False, "error": str(e)}, 502)

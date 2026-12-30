@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 
 import qrterm
+from emojis import merge_surrogates, resolve_face_token, POPULAR_EMOJI_LINES, POPULAR_FACE_TIPS
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -73,6 +74,8 @@ FAKE_HELP = [
     "  F2 / F3      下一个 / 上一个已添加会话（也可 /next /prev）；F4 清屏清缓存",
     "  F7 或 /blind 盲打（输入显示为 hex 数据块）；/tail 只读流；F9 或 /scene 切场景",
     "  /back [条数] 回看当前会话最近消息；/demo 本地试玩；/auto 开关空闲背景流（默认关，平时不自动刷屏）",
+    "  /emoji       emoji 速查表（输入框直接打字/粘贴 emoji 也能发）",
+    "  /face 名称 [附言]  发 QQ 原生小黄脸（如 /face 摸鱼、/face 笑哭 哈哈、/face 285）",
 ]
 
 
@@ -81,6 +84,8 @@ def c_is_exit(c):
 
 
 def char_w(ch):
+    if ch in ("\u200d", "\ufe0f") or unicodedata.combining(ch):
+        return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
@@ -861,7 +866,7 @@ class TerminalUI:
                 self.draw_bottom()
 
     def handle_normal_input(self, raw):
-        s = raw.strip()
+        s = merge_surrogates(raw).strip()
         if not s:
             return
         if not s.startswith("/"):
@@ -870,6 +875,31 @@ class TerminalUI:
 
         parts = s.split()
         cmd = parts[0].lower()
+        if cmd in ("/emoji", "/em"):
+            lines = [{"kind": "dim", "text": "[emoji] 直接在输入框打字或粘贴下面的 emoji 回车即可发送；发 QQ 原生小黄脸用 /face 名称："}]
+            lines.extend({"kind": "plain", "text": "  " + row} for row in POPULAR_EMOJI_LINES)
+            lines.append({"kind": "dim", "text": "[QQ 原生表情] /face 名称或编号 发送（对方 QQ 显示为小黃脸图标）："})
+            lines.extend({"kind": "plain", "text": "  " + row} for row in POPULAR_FACE_TIPS)
+            self.write_lines(lines, force=True)
+            return
+        if cmd in ("/face", "/f"):
+            if len(parts) < 2:
+                self.handle_normal_input("/emoji")
+                return
+            face_ids = []
+            rest_start = 1
+            for p in parts[1:]:
+                rf = resolve_face_token(p)
+                if rf is None:
+                    break
+                face_ids.append(rf)
+                rest_start += 1
+            if not face_ids:
+                self.write_lines([{"kind": "yellow", "text": f"[emoji] 未识别表情 '{parts[1]}'，输 /emoji 查看可用名称或编号（如 /face 摸鱼）"}], force=True)
+                return
+            caption = " ".join(parts[rest_start:])
+            self.send_faces(face_ids, caption)
+            return
         if cmd in ("/help", "/h"):
             self.write_lines([{"kind": "yellow", "text": x} for x in FAKE_HELP], force=True)
             return
@@ -1047,6 +1077,17 @@ class TerminalUI:
         except Exception:
             self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
 
+    def send_faces(self, face_ids, caption=""):
+        if self.active_session < 0:
+            self.write_lines([{"kind": "yellow", "text": "[runner] 请先按 Tab 选群，或用 /g /p 切换目标后再发表情"}], force=True)
+            return
+        try:
+            r = self.http_post("/api/send", {"session_index": self.active_session, "text": caption, "faces": face_ids}, timeout=10)
+            if r.get("ok") is False:
+                self.write_lines([{"kind": "red", "text": f"[delivery error] 表情发送失败：{r.get('error', '')}"}], force=True)
+        except Exception:
+            self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
+
     def set_session(self, idx):
         if any(s["index"] == idx for s in self.sessions):
             self.active_session = idx
@@ -1151,6 +1192,21 @@ class TerminalUI:
         if not ch:
             return ""
 
+        # Windows msvcrt.getwch() 对 BMP 之外的 emoji（如 😂 U+1F602）会拆成 UTF-16 代理对分两次返回，必须合并
+        cp0 = ord(ch)
+        if 0xD800 <= cp0 <= 0xDBFF:
+            try:
+                lo = msvcrt.getwch()
+            except Exception:
+                return ""
+            lcp = ord(lo)
+            if 0xDC00 <= lcp <= 0xDFFF:
+                return chr(0x10000 + ((cp0 - 0xD800) << 10) + (lcp - 0xDC00))
+            if not hasattr(self, "_key_pushback"):
+                self._key_pushback = []
+            self._key_pushback.insert(0, lo)
+            return ""
+
         # Win32 控制台扫描码（ConPTY 下前缀为 '\xe0' 即 'à' 或 '\x00'）：直接读第二字节，绝不查 kbhit
         if ch in ("\x00", "\xe0"):
             try:
@@ -1187,7 +1243,7 @@ class TerminalUI:
             else:
                 if not hasattr(self, "_key_pushback"):
                     self._key_pushback = []
-                self._key_pushback.append(nxt)
+                self._key_pushback.insert(0, nxt)
                 return "\x1b"
         return ch
 
