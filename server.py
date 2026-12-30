@@ -34,6 +34,7 @@ from scenarios import ScenarioEngine, SCENARIOS, SCENARIO_LABELS
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+NAPCAT_START_LOCK = threading.Lock()
 
 MODULE_POOL = [
     "auth_service", "order_core", "cache_redis", "pay_channel", "user_repo",
@@ -541,29 +542,40 @@ class BridgeState:
             raise RuntimeError(f"WebUI API HTTP {e.code}")
 
     def ensure_napcat_running(self, wait_sec=20):
-        if self.napcat_webui_info()["reachable"]:
-            return True
-        napcat_cfg_dir = os.path.normpath(self.cfg.get("napcat_dir") or r"C://NapCat//NodeShell//napcat")
-        node_dir = os.path.dirname(napcat_cfg_dir)
-        if not os.path.exists(os.path.join(node_dir, "index.js")):
-            node_dir = r"C://NapCat//NodeShell"
-        node_exe = os.path.join(node_dir, "node.exe")
-        index_js = os.path.join(node_dir, "index.js")
-        if not os.path.exists(node_exe) or not os.path.exists(index_js):
-            return False
-        try:
-            flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-            logf = open(os.path.join(node_dir, "napcat.log"), "ab")
-            subprocess.Popen([node_exe, index_js], cwd=node_dir, creationflags=flags,
-                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
-        except Exception:
-            return False
-        deadline = time.time() + wait_sec
-        while time.time() < deadline:
+        # 全局串行化启动，防止启动期多个后台线程同时拉起多个 index.js
+        with NAPCAT_START_LOCK:
             if self.napcat_webui_info()["reachable"]:
                 return True
-            time.sleep(0.5)
-        return False
+            napcat_cfg_dir = os.path.normpath(self.cfg.get("napcat_dir") or r"C://NapCat//NodeShell//napcat")
+            node_dir = os.path.dirname(napcat_cfg_dir)
+            if not os.path.exists(os.path.join(node_dir, "index.js")):
+                node_dir = r"C://NapCat//NodeShell"
+            node_exe = os.path.join(node_dir, "node.exe")
+            index_js = os.path.join(node_dir, "index.js")
+            if not os.path.exists(node_exe) or not os.path.exists(index_js):
+                return False
+            # 若 45 秒内刚拉起过 NapCat（WebUI 还在初始化），只等不重复拉起
+            now = time.time()
+            recently_spawned = now - getattr(self, "_last_napcat_spawn", 0.0) < 45.0
+            if not recently_spawned:
+                try:
+                    flags = getattr(subprocess, "DETACHED_PROCESS", 0x8) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                    logf = open(os.path.join(node_dir, "napcat.log"), "ab")
+                    env = os.environ.copy()
+                    # 禁止 NapCat 多进程 fork Worker（fork 子进程在无控制台父进程下会被 Windows 弹出可见终端窗口）
+                    env["NAPCAT_DISABLE_MULTI_PROCESS"] = "1"
+                    env["NAPCAT_DISABLE_MULTIPROCESSING"] = "1"
+                    subprocess.Popen([node_exe, index_js], cwd=node_dir, creationflags=flags,
+                                     stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True, env=env)
+                    self._last_napcat_spawn = time.time()
+                except Exception:
+                    return False
+            deadline = time.time() + wait_sec
+            while time.time() < deadline:
+                if self.napcat_webui_info()["reachable"]:
+                    return True
+                time.sleep(0.5)
+            return False
 
     def sync_directory(self, timeout=10):
         info_j = self.call_onebot("/get_login_info", {}, timeout=timeout)

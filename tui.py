@@ -68,12 +68,16 @@ FAKE_HELP = [
     "  Tab 或 /ls   打开会话管理器（↑↓ 移动、打字搜群名/好友名、回车进入、Esc/Tab 关闭、Ctrl+R 登录同步）",
     "  /login       检查登录并同步群列表与好友列表；/webui 打开 NapCat 扫码登录页",
     "  /g 关键词 消息  用群名关键词切群发消息（如 /g 摸鱼 今晚走吗），也支持群号；/p 关键词 消息 私聊",
-    "  Esc          老板警戒态（假终端，敲命令只回假结果；暗号 moyu 或 Ctrl+\\ 解除）",
+    "  Esc          老板警戒态（假 CMD 伪装，敲命令只回假结果；输 exit 或暗号 moyu 或 Ctrl+\\ 返回聊天）",
     "  Ctrl+\\      备用键：警戒态强制解除；平时清屏阅后即焚",
     "  F2 / F3      下一个 / 上一个已添加会话（也可 /next /prev）；F4 清屏清缓存",
     "  F7 或 /blind 盲打（输入显示为 hex 数据块）；/tail 只读流；F9 或 /scene 切场景",
     "  /back [条数] 回看当前会话最近消息；/demo 本地试玩；/auto 开关空闲背景流（默认关，平时不自动刷屏）",
 ]
+
+
+def c_is_exit(c):
+    return c in ("exit", "exit /b", "quit")
 
 
 def char_w(ch):
@@ -215,7 +219,8 @@ class TerminalUI:
         if self.mode != "tail":
             sep_row = rows - 1
             in_row = rows
-            prompt = f"PS {self.cwd}> "
+            prompt = f"{self.cwd}> " if self.mode == "locked" else f"PS {self.cwd}> "
+            prompt_color = "\x1b[0m" if self.mode == "locked" else "\x1b[93m"
             view, vpos = self.inp.render_view(self.blind)
             max_text_w = max(10, cols - text_w(prompt) - 2)
             # 如果文本过长，只显示光标附近窗口
@@ -224,7 +229,7 @@ class TerminalUI:
             view = clip_w(view, max_text_w)
 
             out.append(f"\x1b[{sep_row};1H\x1b[K\x1b[90m" + "-" * min(cols - 1, 120) + RESET)
-            out.append(f"\x1b[{in_row};1H\x1b[K\x1b[93m{prompt}{RESET}{view}")
+            out.append(f"\x1b[{in_row};1H\x1b[K{prompt_color}{prompt}{RESET}{view}")
             cur_col = text_w(prompt) + text_w(view) + 1
             cur_col = min(cols - 1, max(1, cur_col))
             out.append(f"\x1b[{in_row};{cur_col}H")
@@ -745,7 +750,7 @@ class TerminalUI:
         cmd = raw.strip()
         if not cmd:
             return
-        if cmd == self.unlock_code:
+        if cmd == self.unlock_code or c_is_exit(raw.strip().lower()):
             self.exit_locked()
             return
         cwd_line = f"{self.cwd}> {cmd}"
@@ -754,6 +759,27 @@ class TerminalUI:
         if c in ("cls", "clear"):
             self.wipe_screen([])
             return
+        elif c in ("help", "/help", "/?", "help /?"):
+            out += [{"kind": "plain", "text": x} for x in [
+                "有关某个命令的详细信息，请键入 HELP 命令名",
+                "ASSOC          显示或修改文件扩展名关联。",
+                "CD             显示当前目录的名称或将其更改。",
+                "CHDIR          显示当前目录的名称或将其更改。",
+                "CLS            清除屏幕。",
+                "DIR            显示一个目录中的文件和子目录。",
+                "ECHO           显示消息，或将命令回显打开或关上。",
+                "EXIT           退出 CMD.EXE 程序(命令解释程序)。",
+                "FIND           在文件中搜索文字字符串。",
+                "MKDIR          创建一个目录。",
+                "MORE           一次显示一个结果屏幕。",
+                "PATH           显示或设置可执行文件的搜索路径。",
+                "SET            显示、设置或删除 Windows 环境变量。",
+                "TASKLIST       显示包括服务在内的所有当前运行的任务。",
+                "TYPE           显示文本文件的内容。",
+                "VER            显示 Windows 版本。",
+            ]]
+        elif c == "ver":
+            out.append({"kind": "plain", "text": "Microsoft Windows [版本 10.0.26100.2605]"})
         elif c in ("dir", "ls"):
             out += [{"kind": "plain", "text": x} for x in [
                 " Mode                 LastWriteTime         Length Name",
