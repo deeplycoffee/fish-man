@@ -1,16 +1,29 @@
 # fish-man · 摸鱼终端 🐟
 
-> 伪装成 **SQL 查询结果 / 下载进度 / 报错堆栈 / Vite WebSocket 帧 / pytest 日志** 的 QQ 聊天工具 —— 没有头像、没有气泡、没有群名、没有彩色昵称，聊天内容直接变成数据交互日志里的一个字段。
+> 把 QQ 聊天伪装成 **SQL 查询 / 下载进度 / 报错堆栈 / Vite WebSocket 帧 / pytest 测试** 数据流 —— 没有头像、没有气泡、没有群名，群友昵称保留前 4 个字、统一普通白字，聊天只在有消息进出时前后穿插假数据，平时屏幕保持静止。
 
-**English TL;DR:** `fish-man` disguises QQ chat as realistic developer data streams (SQL rows / dependency downloads / stack traces / Vite HMR WebSocket frames / pytest logs). It includes a native **VS Code integrated terminal TUI** (`tui.py`), Esc fake-terminal **boss key**, hex blind-typing, read-only log stream, and an embedded VS Code tab extension. Powered by NapCat (OneBot 11) with **zero pip dependencies** (pure Python stdlib).
+**English TL;DR:** `fish-man` disguises QQ chat as realistic developer data streams (SQL rows, dependency downloads, stack traces, Vite HMR WebSocket frames, pytest). Chat lines appear in plain white with 4-char nicknames, interleaved with brief context lines **only when messages arrive** (no idle spam). Includes login & contact-directory sync (groups + friends), a searchable session manager, native **VS Code terminal TUI**, fake-terminal **boss key**, and hex blind-typing. Powered by NapCat (OneBot 11), pure Python stdlib — **zero pip dependencies**.
 
-![SQL 场景运行截图](docs/screenshot-v2.png)
+## 🖼️ 界面预览
+
+**1. SQL 查询场景（4 字昵称白字 + 前后穿插 SQL 上下文，无消息时静止）**
+
+![SQL 查询场景](docs/screenshot-sql.png)
+
+**2. 会话与登录管理面板（登录/扫码、同步群聊与私聊列表、搜索切换）**
+
+![会话与登录管理](docs/screenshot-manager.png)
+
+**3. 依赖下载场景（聊天嵌入下载任务 `note` 字段，穿插在分块校验日志之间）**
+
+![下载场景](docs/screenshot-download.png)
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B%20stdlib%20only-brightgreen.svg)
 ![VS Code](https://img.shields.io/badge/VS%20Code-integrated%20terminal%20TUI-blueviolet.svg)
 
 ---
+
 
 ## ✨ 两种运行方式（推荐 TUI）
 
@@ -44,9 +57,9 @@
 | `/scene download` | pip/wheel/模型权重持续下载（进度条、速度、ETA 逐行推进、sha256 校验） | 并发下载任务的进度注释：`worker=order_core  pct=65% \| note=...` |
 | `/scene error` | Python Traceback 堆栈、Vite Vue 模板报错、502/500 网关错误、限流告警 | 异常中间件打印的请求体参数：`body="..."` |
 | `/scene vite` | Vite HMR 热更新（贴合 Vue/TS 项目）、资源打包体积清单 | WebSocket 自定义数据帧：`[ws:5173] ← custom frame from=... data="..."` |
-| `/scene pytest` | 测试用例通过、覆盖率报告 | `[INFO] [模块名] 聊天内容` |
+| `/scene pytest` | 测试用例通过、覆盖率报告 | `[INFO] [昵称前4字] 聊天内容` |
 
-> 发言人的**真实昵称永远不会显示**，而是按 QQ 号稳定映射为模块名（如 `order_core`），方便分辨是谁在说话。也可在 `config.json` 的 `module_aliases` 自定义。
+> 发言人显示**群名片/昵称的前 4 个字**（如 `产品经理`），所有聊天正文统一使用普通白字（无颜色），靠名字区分不同群友。想关掉穿插上下文可在 `config.json` 设 `context_lines: false`。
 > 图片、表情、语音、卡片一律只显示 `[图片]` 等文本占位（网页版 CSP 禁掉 `img-src`），想看图用 `/img` 把链接复制到剪贴板。
 
 
