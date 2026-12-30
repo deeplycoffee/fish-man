@@ -1,0 +1,688 @@
+# -*- coding: utf-8 -*-
+"""
+fish-man 终端版（直接跑在 VS Code 下方「终端」面板里）
+
+用法：在 VS Code 新建一个终端，进入本目录后运行：
+    python tui.py
+（后端 server.py 未启动时会自动以无窗口方式在后台拉起）
+
+纯标准库实现（msvcrt + ANSI 滚动区），支持中文输入法整段上屏、光标左右移动。
+"""
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+IS_WIN = sys.platform.startswith("win")
+if IS_WIN:
+    import ctypes
+    import msvcrt
+
+ANSI = {
+    "dim": "\x1b[90m",
+    "plain": "\x1b[0m",
+    "green": "\x1b[92m",
+    "red": "\x1b[91m",
+    "yellow": "\x1b[93m",
+    "cyan": "\x1b[96m",
+    "purple": "\x1b[95m",
+    "blue": "\x1b[94m",
+}
+RESET = "\x1b[0m"
+
+FAKE_HELP = [
+    "[help] 直接打字 + 回车 = 发消息；输入指令：",
+    "  Esc        老板警戒态（假终端，敲命令只回假结果；输暗号 moyu 或按 Ctrl+\\ 解除）",
+    "  Ctrl+\\     备用键：警戒态强制解除；平时清屏阅后即焚",
+    "  F2/F3      切换会话（F2 下一个，F3 上一个）或 /next /prev /u 序号",
+    "  F7         盲打模式（输入内容在屏幕上显示为 hex 数据块）或 /blind",
+    "  F8         只读高速日志流（隐藏输入行）或 /tail",
+    "  F9         切换场景或 /scene [sql|download|error|vite|pytest]",
+    "  F4         清屏并清后端缓存（阅后即焚）或 /clear",
+    "  /g 群号 [消息]  /p QQ号 [消息]  /back [条数]  /demo  /img 复制最近图片链接",
+]
+
+
+def char_w(ch):
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_w(s):
+    return sum(char_w(c) for c in s)
+
+
+def clip_w(s, max_w):
+    if max_w <= 0:
+        return ""
+    out, w = [], 0
+    for ch in s:
+        cw = char_w(ch)
+        if w + cw > max_w:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out)
+
+
+class InputBuffer:
+    def __init__(self):
+        self.buf = []
+        self.pos = 0
+
+    @property
+    def text(self):
+        return "".join(self.buf)
+
+    def insert(self, ch):
+        for c in ch:
+            self.buf.insert(self.pos, c)
+            self.pos += 1
+
+    def backspace(self):
+        if self.pos > 0:
+            del self.buf[self.pos - 1]
+            self.pos -= 1
+
+    def delete(self):
+        if self.pos < len(self.buf):
+            del self.buf[self.pos]
+
+    def clear(self):
+        self.buf = []
+        self.pos = 0
+
+    def render_view(self, blind):
+        if not blind:
+            return self.text, self.pos
+        # 盲打：把真实文本映射成 hex 数据块，绝不在屏幕出现原文
+        raw = self.text.encode("utf-8")
+        hexs = raw.hex(" ")
+        return hexs, len(hexs)
+
+
+class TerminalUI:
+    def __init__(self, base_url):
+        self.base_url = base_url.rstrip("/")
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.input_q = queue.Queue()
+        self.inp = InputBuffer()
+
+        self.mode = "normal"  # normal | locked | tail
+        self.blind = False
+        self.sessions = []
+        self.active_session = -1
+        self.last_seq = 0
+        self.last_amb = 0
+        self.amb_history = []
+        self.hidden_count = 0
+        self.cwd = os.getcwd().replace("/", "\\")
+        self.unlock_code = "moyu"
+        self.page_title = "pytest - test session"
+        self.cols, self.rows = 80, 24
+
+    # ---------- HTTP ----------
+    def http_get(self, path, timeout=3):
+        with urllib.request.urlopen(self.base_url + path, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    def http_post(self, path, body, timeout=8):
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            self.base_url + path, data=data,
+            headers={"Content-Type": "application/json", "X-Moyu-Client": "1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    # ---------- ANSI 绘制（所有输出都持锁） ----------
+    def ensure_ansi(self):
+        if not IS_WIN:
+            return
+        k32 = ctypes.windll.kernel32
+        h = k32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if k32.GetConsoleMode(h, ctypes.byref(mode)):
+            k32.SetConsoleMode(h, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+    def size(self):
+        sz = shutil.get_terminal_size((100, 30))
+        return max(40, sz.columns), max(10, sz.lines)
+
+    def region_top(self):
+        return self.rows if self.mode == "tail" else max(3, self.rows - 2)
+
+    def draw_bottom(self, force=False):
+        cols, rows = self.size()
+        if force or (cols, rows) != (self.cols, self.rows):
+            self.cols, self.rows = cols, rows
+            top = self.region_top()
+            sys.stdout.write(f"\x1b[r\x1b[1;{top}r")
+            sys.stdout.flush()
+        out = []
+        if self.mode != "tail":
+            sep_row = rows - 1
+            in_row = rows
+            prompt = f"PS {self.cwd}> "
+            view, vpos = self.inp.render_view(self.blind)
+            max_text_w = max(10, cols - text_w(prompt) - 2)
+            # 如果文本过长，只显示光标附近窗口
+            if text_w(view) > max_text_w:
+                view = view[-max(5, max_text_w // 2):] if vpos >= len(view) else view[:max_text_w]
+            view = clip_w(view, max_text_w)
+
+            out.append(f"\x1b[{sep_row};1H\x1b[K\x1b[90m" + "-" * min(cols - 1, 120) + RESET)
+            out.append(f"\x1b[{in_row};1H\x1b[K\x1b[93m{prompt}{RESET}{view}")
+            cur_col = text_w(prompt) + text_w(view) + 1
+            cur_col = min(cols - 1, max(1, cur_col))
+            out.append(f"\x1b[{in_row};{cur_col}H")
+        else:
+            out.append(f"\x1b[{self.rows};1H")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+    def write_lines(self, lines, force=False):
+        if not lines:
+            return
+        with self.lock:
+            top = self.region_top()
+            cols = self.cols
+            out = [f"\x1b[{top};1H"]
+            for item in lines:
+                if isinstance(item, str):
+                    kind, txt = "plain", item
+                else:
+                    kind, txt = item.get("kind", "plain"), item.get("text", "")
+                txt = txt.replace("\n", " ").replace("\r", "")
+                txt = clip_w(txt, max(10, cols - 2))
+                color = ANSI.get(kind, ANSI["plain"])
+                out.append("\n\r" + color + txt + RESET)
+            sys.stdout.write("".join(out))
+            self.draw_bottom(force=False)
+
+    def wipe_screen(self, lines):
+        with self.lock:
+            self.cols, self.rows = self.size()
+            top = self.region_top()
+            sys.stdout.write(f"\x1b[r\x1b[2J\x1b[H\x1b[1;{top}r")
+            sys.stdout.write(f"\x1b[{top};1H")
+            for item in lines:
+                kind, txt = (item if isinstance(item, dict) else {"kind": "plain", "text": item}).values()
+                txt = clip_w(str(txt).replace("\n", " "), max(10, self.cols - 2))
+                sys.stdout.write(f"\x1b[{self.region_top()};1H\x1b[K" + ANSI.get(kind, "") + txt + RESET + "\n")
+                sys.stdout.write(f"\x1b[{self.region_top()};1H")
+            sys.stdout.flush()
+            self.draw_bottom(force=True)
+
+    def fake_boot_lines(self):
+        return [
+            {"kind": "dim", "text": "============================= test session starts ============================="},
+            {"kind": "plain", "text": "platform win32 -- Python 3.12.4, pytest-8.2.2, pluggy-1.5.0"},
+            {"kind": "dim", "text": "collected 48 items"},
+            {"kind": "plain", "text": f"running: {self.fake_path_for(self.active_session)}"},
+        ]
+
+    def fake_path_for(self, idx):
+        for s in self.sessions:
+            if s["index"] == idx:
+                return s["fake_path"]
+        return "tests/test_smoke.py"
+
+    # ---------- 模式切换 ----------
+    def enter_locked(self):
+        self.mode = "locked"
+        self.inp.clear()
+        lines = [
+            f"{self.cwd}> pytest tests/ -x --tb=short",
+            "============================= test session starts =============================",
+            "platform win32 -- Python 3.12.4, pytest-8.2.2, pluggy-1.5.0",
+            "",
+            "_____________________________ test_refund_callback ____________________________",
+            "    def test_refund_callback():",
+            ">       resp = client.post('/api/refund/callback', json=payload)",
+            "E       AssertionError: expected status 200, got 502",
+            "E       assert 502 == 200",
+            "",
+            "tests\\test_pay_channel.py:142: AssertionError",
+            "=========================== short test summary info ===========================",
+            "FAILED tests/test_pay_channel.py::test_refund_callback - AssertionError: 502",
+            "=================== 1 failed, 29 passed, 1 warning in 5.43s ===================",
+        ]
+        self.wipe_screen([
+            {"kind": "red" if x.startswith(("E ", "FAILED")) else ("dim" if "=" in x else "plain"), "text": x}
+            for x in lines
+        ])
+
+    def exit_locked(self):
+        self.mode = "normal"
+        self.inp.clear()
+        self.hidden_count = 0
+        self.wipe_screen(self.fake_boot_lines())
+
+    def enter_tail(self):
+        self.mode = "tail"
+        self.wipe_screen([{"kind": "dim", "text": "$ tail -f /var/log/server/access.log"}])
+        sys.stdout.write(f"\x1b[1;{self.rows}r\x1b[{self.rows};1H")
+        sys.stdout.flush()
+
+    def exit_tail(self):
+        self.mode = "normal"
+        self.wipe_screen(self.fake_boot_lines())
+
+    def clear_shred(self):
+        try:
+            r = self.http_post("/api/clear", {})
+            self.last_seq = r.get("last_seq", self.last_seq)
+        except Exception:
+            pass
+        self.wipe_screen(self.fake_boot_lines())
+
+    # ---------- 假 PowerShell ----------
+    def fake_shell(self, raw):
+        cmd = raw.strip()
+        if not cmd:
+            return
+        if cmd == self.unlock_code:
+            self.exit_locked()
+            return
+        cwd_line = f"{self.cwd}> {cmd}"
+        c = cmd.lower()
+        out = [{"kind": "plain", "text": cwd_line}]
+        if c in ("cls", "clear"):
+            self.wipe_screen([])
+            return
+        elif c in ("dir", "ls"):
+            out += [{"kind": "plain", "text": x} for x in [
+                " Mode                 LastWriteTime         Length Name",
+                "----                 -------------         ------ ----",
+                "d-----  2026/12/28     16:40                src",
+                "d-----  2026/12/28     17:22                node_modules",
+                "d-----  2026/12/28     17:22                tests",
+                "-a----  2026/12/29     11:31           3124 package.json",
+                "-a----  2026/12/28     18:20            482 vite.config.ts",
+            ]]
+        elif c.startswith("git status"):
+            out += [{"kind": "plain", "text": x} for x in [
+                "On branch dev", "Your branch is up to date with 'origin/dev'.", "",
+                "Changes not staged for commit:",
+                "\tmodified:   src/views/ParametersView.vue", "\tmodified:   src/api/parameters.ts",
+            ]]
+        elif c.startswith("pytest"):
+            for i in range(8):
+                out.append({"kind": "green", "text": f"tests/test_parameters.py::test_case_{i+1} PASSED [{(i+1)*12}%]"})
+            out.append({"kind": "green", "text": "8 passed in 0.92s"})
+        elif c == "whoami":
+            out.append({"kind": "plain", "text": "desktop-work\\developer"})
+        elif c.startswith("git log"):
+            out.append({"kind": "yellow", "text": "commit 9f3c1a2b8e4d (HEAD -> dev)"})
+            out.append({"kind": "plain", "text": "Date:   Tue Dec 30 10:12:40 2026 +0800"})
+            out.append({"kind": "plain", "text": "    fix: param save validation"})
+        else:
+            out.append({"kind": "plain", "text": f"'{cmd}' 不是内部或外部命令，也不是可运行的程序"})
+            out.append({"kind": "plain", "text": "或批处理文件。"})
+        self.write_lines(out, force=True)
+
+    # ---------- 指令与消息发送 ----------
+    def handle_normal_input(self, raw):
+        s = raw.strip()
+        if not s:
+            return
+        if not s.startswith("/"):
+            self.send_text(s)
+            return
+
+        parts = s.split()
+        cmd = parts[0].lower()
+        if cmd in ("/help", "/h"):
+            self.write_lines([{"kind": "yellow", "text": x} for x in FAKE_HELP], force=True)
+            return
+        if cmd in ("/clear", "/cls"):
+            self.clear_shred()
+            return
+        if cmd == "/blind":
+            self.blind = not self.blind
+            return
+        if cmd == "/tail":
+            self.enter_tail()
+            return
+        if cmd == "/next" or (cmd == "/u" and len(parts) < 2):
+            self.switch_rel(1)
+            return
+        if cmd == "/prev":
+            self.switch_rel(-1)
+            return
+        if cmd == "/u" and len(parts) >= 2:
+            try:
+                self.set_session(int(parts[1]))
+            except Exception:
+                pass
+            return
+        if cmd == "/scene":
+            try:
+                arg = parts[1] if len(parts) > 1 else None
+                r = self.http_post("/api/scenario", {"name": arg} if arg else {"action": "next"})
+                self.write_lines([{"kind": "dim", "text": f"[scenario] -> {r.get('scenario')} ({r.get('label')})"}], force=True)
+            except Exception:
+                pass
+            return
+        if cmd in ("/g", "/p") and len(parts) >= 2 and parts[1].isdigit():
+            stype = "group" if cmd == "/g" else "private"
+            sid = int(parts[1])
+            msg = s.split(parts[1], 1)[1].strip() if len(parts) > 1 else ""
+            try:
+                r = self.http_post("/api/session", {"type": stype, "id": sid})
+                self.active_session = r["session_index"]
+                self.sessions = [x for x in self.sessions if x["index"] != self.active_session] + [r["session"]]
+                self.wipe_screen(self.fake_boot_lines())
+                if msg:
+                    self.send_text(msg)
+            except Exception:
+                pass
+            return
+        if cmd == "/back":
+            try:
+                n = int(parts[1]) if len(parts) > 1 else 15
+                r = self.http_get("/api/poll?after=0&after_amb=999999999")
+                ms = [m for m in r["messages"] if self.active_session < 0 or m["session_index"] == self.active_session][-n:]
+                lines = []
+                for m in ms:
+                    lines.extend(m.get("lines", []))
+                self.write_lines(lines, force=True)
+            except Exception:
+                pass
+            return
+        if cmd == "/demo":
+            on = getattr(self, "demo_on", False)
+            try:
+                r = self.http_post("/api/demo", {"action": "stop" if on else "start"})
+                self.demo_on = not on
+                if not on and r.get("session_index") is not None:
+                    self.active_session = r["session_index"]
+                    b = self.http_get("/api/bootstrap")
+                    self.sessions = b.get("sessions", [])
+                    self.last_seq = b.get("last_seq", self.last_seq)
+                    self.last_amb = b.get("last_amb", self.last_amb)
+                self.wipe_screen(self.fake_boot_lines())
+            except Exception:
+                pass
+            return
+        if cmd == "/img":
+            try:
+                r = self.http_get("/api/last_image")
+                if r.get("url"):
+                    self.copy_clipboard(r["url"])
+                    self.write_lines([{"kind": "dim", "text": "[cache] image url copied to clipboard"}], force=True)
+            except Exception:
+                pass
+            return
+        # 未知 / 指令不发给 QQ，直接忽略或提示
+        self.write_lines([{"kind": "dim", "text": f"[runner] unknown local cmd: {cmd} (输入 /help 查看本地指令)"}], force=True)
+
+    def copy_clipboard(self, text):
+        if not IS_WIN:
+            return
+        subprocess.run(["clip"], input=text.encode("utf-16le"), check=False)
+
+    def send_text(self, text):
+        if self.active_session < 0:
+            self.write_lines([{"kind": "yellow", "text": "[runner] 请先 /g 群号 消息 或 /p QQ号 消息 发送，或先跑 /demo 本地试玩"}], force=True)
+            return
+        try:
+            self.http_post("/api/send", {"session_index": self.active_session, "text": text}, timeout=10)
+        except Exception:
+            self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
+
+    def set_session(self, idx):
+        if any(s["index"] == idx for s in self.sessions):
+            self.active_session = idx
+            self.wipe_screen(self.fake_boot_lines())
+
+    def switch_rel(self, delta):
+        if not self.sessions:
+            return
+        idxs = [s["index"] for s in self.sessions]
+        try:
+            p = idxs.index(self.active_session)
+        except ValueError:
+            p = 0
+        self.active_session = idxs[(p + delta) % len(idxs)]
+        self.wipe_screen(self.fake_boot_lines())
+
+    # ---------- 后台轮询 ----------
+    def poll_worker(self):
+        while not self.stop_event.is_set():
+            try:
+                r = self.http_get(f"/api/poll?after={self.last_seq}&after_amb={self.last_amb}", timeout=3)
+                if r.get("ok"):
+                    self.last_seq = r["last_seq"]
+                    self.last_amb = r.get("last_amb", self.last_amb)
+                    self.sessions = r.get("sessions", self.sessions)
+                    for a in r.get("ambient", []):
+                        self.amb_history.append(a)
+                    if len(self.amb_history) > 120:
+                        self.amb_history = self.amb_history[-120:]
+                    with self.lock:
+                        if self.mode == "tail":
+                            pass  # tail 由本地高速刷屏驱动
+                        elif self.mode == "normal":
+                            out = list(r.get("ambient", []))
+                            for m in r.get("messages", []):
+                                if m["session_index"] == self.active_session or (self.active_session < 0 and m["session_index"] == 0):
+                                    if m.get("is_self") and not self.show_self_sent:
+                                        continue
+                                    out.extend(m.get("lines", []))
+                            if out:
+                                self.write_lines(out)
+                        else:
+                            self.hidden_count += len(r.get("messages", []))
+            except Exception:
+                pass
+            self.stop_event.wait(1.0)
+
+    def tail_worker(self):
+        import random
+        while not self.stop_event.is_set():
+            if self.mode == "tail" and self.amb_history:
+                batch = []
+                for _ in range(random.randint(1, 3)):
+                    batch.append(random.choice(self.amb_history))
+                self.write_lines(batch)
+            time.sleep(0.16)
+
+    # ---------- 键盘读取（msvcrt 批量读取，兼容中文输入法一次上屏多字） ----------
+    def key_worker(self):
+        while not self.stop_event.is_set():
+            try:
+                ch = msvcrt.getwch()
+            except Exception:
+                time.sleep(0.02)
+                continue
+            self.handle_key(ch)
+            # 同批次连读，防止 IME 整段提交丢字
+            drained = 0
+            while msvcrt.kbhit() and drained < 64:
+                c2 = msvcrt.getwch()
+                self.handle_key(c2)
+                drained += 1
+
+    def handle_key(self, ch):
+        action = None
+        arg = None
+        with self.lock:
+            if ch in ("\x00", "\xe0"):
+                sc = msvcrt.getwch()
+                if self.mode == "tail" and sc != "66":
+                    return
+                if sc == "60":
+                    self.switch_rel(1)
+                elif sc == "84" or sc == "61":
+                    self.switch_rel(-1)
+                elif sc == "62":
+                    self.clear_shred()
+                elif sc == "65":
+                    self.blind = not self.blind
+                    self.draw_bottom(force=True)
+                elif sc == "66":
+                    if self.mode == "normal":
+                        self.enter_tail()
+                    elif self.mode == "tail":
+                        self.exit_tail()
+                elif sc == "67":
+                    action = "scene"
+                elif sc == "75":
+                    self.inp.pos = max(0, self.inp.pos - 1)
+                    self.draw_bottom()
+                elif sc == "77":
+                    self.inp.pos = min(len(self.inp.buf), self.inp.pos + 1)
+                    self.draw_bottom()
+                elif sc == "71":
+                    self.inp.pos = 0
+                    self.draw_bottom()
+                elif sc == "79":
+                    self.inp.pos = len(self.inp.buf)
+                    self.draw_bottom()
+                elif sc == "83":
+                    self.inp.delete()
+                    self.draw_bottom()
+            elif ch == "\x1b":
+                if self.mode in ("normal", "tail"):
+                    self.enter_locked()
+            elif ch == "\x1c":  # Ctrl+\
+                if self.mode == "locked":
+                    self.exit_locked()
+                elif self.mode == "tail":
+                    self.exit_tail()
+                else:
+                    self.clear_shred()
+            elif ch == "\x03":
+                self.stop_event.set()
+            elif self.mode != "tail":
+                if ch in ("\r", "\n"):
+                    val = self.inp.text
+                    self.inp.clear()
+                    if self.mode == "locked":
+                        if val.strip() == self.unlock_code:
+                            self.exit_locked()
+                        else:
+                            self.fake_shell(val)
+                    else:
+                        action = "normal_input"
+                        arg = val
+                elif ch in ("\x08", "\x7f"):
+                    self.inp.backspace()
+                    self.draw_bottom()
+                elif ord(ch) >= 32:
+                    self.inp.insert(ch)
+                    self.draw_bottom()
+
+        # 网络调用放在锁外，避免阻塞后台日志线程
+        if action == "normal_input" and arg.strip():
+            self.handle_normal_input(arg)
+        elif action == "scene":
+            self.cycle_scene()
+        self.draw_bottom()
+
+    def cycle_scene(self):
+        try:
+            r = self.http_post("/api/scenario", {"action": "next"})
+            self.write_lines([{"kind": "dim", "text": f"[scenario] -> {r.get('scenario')}"}])
+        except Exception:
+            pass
+
+    # ---------- 启动与主循环 ----------
+    def bootstrap(self):
+        b = self.http_get("/api/bootstrap", timeout=3)
+        self.sessions = b.get("sessions", [])
+        self.last_seq = b.get("last_seq", 0)
+        self.last_amb = b.get("last_amb", 0)
+        self.unlock_code = b.get("boss_unlock_code", "moyu")
+        self.show_self_sent = b.get("show_self_sent", True)
+        self.page_title = b.get("page_title", "pytest - test session")
+        # 同步 fake_cwd 到后端场景引擎
+        try:
+            self.http_post("/api/scenario", {"name": b.get("scenario", "sql"), "fake_cwd": self.cwd})
+        except Exception:
+            pass
+
+    def run(self):
+        self.ensure_ansi()
+        try:
+            self.bootstrap()
+        except Exception as e:
+            print("Cannot connect to local bridge server:", e)
+            return
+        self.cols, self.rows = self.size()
+        sys.stdout.write("\x1b[?25h\x1b[r\x1b[2J\x1b[H")
+        sys.stdout.write(f"\x1b[1;{self.region_top()}r")
+        sys.stdout.flush()
+        self.wipe_screen(self.fake_boot_lines() + [
+            {"kind": "dim", "text": "运行中。输入 /demo 本地试玩，输入 /help 查看指令，Esc 为老板键。"}
+        ])
+
+        threading.Thread(target=self.poll_worker, daemon=True).start()
+        threading.Thread(target=self.tail_worker, daemon=True).start()
+        t = threading.Thread(target=self.key_worker, daemon=True)
+        t.start()
+
+        try:
+            while not self.stop_event.is_set():
+                time.sleep(0.1)
+                if IS_WIN and not t.is_alive():
+                    break
+        except KeyboardInterrupt:
+            pass
+        finally:
+            with self.lock:
+                # 退出时恢复全屏滚动区并留一屏干净的测试摘要
+                sys.stdout.write("\x1b[r\x1b[2J\x1b[H")
+                sys.stdout.write("=================== 48 passed, 1 warning in 3.21s ===================\n")
+                sys.stdout.write("PS " + self.cwd + "> ")
+                sys.stdout.flush()
+
+
+def main():
+    base_url = "http://127.0.0.1:8765"
+    if not ensure_backend(base_url):
+        print("启动本地桥接服务失败，请先运行 python server.py")
+        return
+    TerminalUI(base_url).run()
+
+
+def ensure_backend(base_url):
+    try:
+        urllib.request.urlopen(base_url + "/api/health", timeout=1.5).read()
+        return True
+    except Exception:
+        pass
+    if not IS_WIN:
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    import subprocess as sp
+    sp.Popen([sys.executable, os.path.join(BASE_DIR, "server.py")],
+             cwd=BASE_DIR, creationflags=creationflags,
+             stdout=sp.DEVNULL, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
+    for _ in range(30):
+        time.sleep(0.3)
+        try:
+            urllib.request.urlopen(base_url + "/api/health", timeout=1).read()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+if __name__ == "__main__":
+    main()

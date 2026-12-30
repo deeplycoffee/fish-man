@@ -26,6 +26,8 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from scenarios import ScenarioEngine, SCENARIOS, SCENARIO_LABELS
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
@@ -81,6 +83,12 @@ class BridgeState:
         self.recent_sent = deque(maxlen=50)  # [(text, ts)] 防止自发消息回显重复
         self.demo_running = False
         self.demo_thread = None
+        self.ambient = deque(maxlen=1000)
+        self.aseq = 0
+        self.engine = ScenarioEngine(cfg.get("scenario", "sql"))
+        self.engine.fake_cwd = cfg.get("fake_cwd", "D:////projects////order-service")
+        self.ambient_running = False
+        self.ambient_thread = None
 
         for item in cfg["sessions"]:
             t = item.get("type", "group")
@@ -137,6 +145,7 @@ class BridgeState:
         }
         if image_url:
             self.last_image_url = image_url
+        item["lines"] = self.engine.format_chat(item)
         with self.lock:
             self.seq += 1
             item["seq"] = self.seq
@@ -144,12 +153,44 @@ class BridgeState:
             last_seq = self.seq
         return item, last_seq
 
-    def poll(self, after_seq):
+    def push_ambient(self, lines):
+        with self.lock:
+            for ln in lines:
+                self.aseq += 1
+                self.ambient.append({"aseq": self.aseq, "kind": ln["kind"], "text": ln["text"]})
+
+    def start_ambient_worker(self):
+        if self.ambient_running:
+            return
+        self.ambient_running = True
+        self.ambient_thread = threading.Thread(target=self._ambient_loop, daemon=True)
+        self.ambient_thread.start()
+
+    def _ambient_loop(self):
+        while self.ambient_running:
+            if not self.cfg.get("fake_log_enabled", True):
+                time.sleep(1.0)
+                continue
+            chunk = self.engine.next_ambient_chunk()
+            for ln in chunk:
+                if not self.cfg.get("fake_log_enabled", True):
+                    break
+                self.push_ambient([ln])
+                time.sleep(random.uniform(0.12, 0.32))
+            time.sleep(random.uniform(2.2, 4.8))
+
+    def poll(self, after_seq, after_amb=0):
         with self.lock:
             msgs = [m for m in self.messages if m["seq"] > after_seq]
+            ambs = [a for a in self.ambient if a["aseq"] > after_amb]
             return {
                 "messages": msgs,
+                "ambient": ambs,
                 "last_seq": self.seq,
+                "last_amb": self.aseq,
+                "scenario": self.engine.scenario,
+                "scenario_label": SCENARIO_LABELS.get(self.engine.scenario, ""),
+                "scenario_list": SCENARIOS,
                 "sessions_count": len(self.sessions),
             }
 
@@ -402,12 +443,15 @@ class Handler(BaseHTTPRequestHandler):
                 "show_self_sent": STATE.cfg["show_self_sent"],
                 "sessions": STATE.public_sessions(),
                 "last_seq": STATE.seq,
+                "last_amb": STATE.aseq,
+                "scenario": STATE.engine.scenario,
             })
             return
 
         if path == "/api/poll":
             after = int(qs.get("after", ["0"])[0])
-            r = STATE.poll(after)
+            after_amb = int(qs.get("after_amb", ["0"])[0])
+            r = STATE.poll(after, after_amb)
             r["ok"] = True
             r["sessions"] = STATE.public_sessions()
             self._send_json(r)
@@ -510,6 +554,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clear":
             seq = STATE.clear()
             self._send_json({"ok": True, "last_seq": seq})
+
+        if path == "/api/scenario":
+            if body.get("fake_cwd"):
+                STATE.cfg["fake_cwd"] = str(body["fake_cwd"])
+                STATE.engine.fake_cwd = str(body["fake_cwd"])
+            if "action" in body and body["action"] == "next":
+                cur = STATE.engine.next_scenario()
+            else:
+                name = body.get("name", "")
+                ok = STATE.engine.set_scenario(name)
+                cur = STATE.engine.scenario if ok else STATE.engine.scenario
+            self._send_json({"ok": True, "scenario": cur, "label": SCENARIO_LABELS.get(cur, cur)})
             return
 
         if path == "/api/demo":
@@ -554,6 +610,7 @@ def main():
             print(f"{u.get('user_id')}\t{u.get('nickname')}\t{u.get('remark') or ''}")
         return
 
+    STATE.start_ambient_worker()
     server = QuietThreadingHTTPServer(
         (cfg["listen_host"], int(cfg["listen_port"])), Handler
     )

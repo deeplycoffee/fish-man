@@ -26,6 +26,7 @@
   .lv-INFO { color: #9cdcfe; }
   .lv-WARN { color: #dcdcaa; }
   .lv-DEBUG { color: #4ec9b0; }
+  .lv-cyan { color: #4ec9b0; }
   .lv-ERR { color: #f44747; }
   .lv-PASS { color: #4ec9b0; font-weight: normal; }
   .mod { color: #c586c0; }
@@ -74,37 +75,15 @@
   let lastSeq = 0;
   let lastBackendSeq = 0;
   let hiddenBacklog = [];     // 老板键期间后台收到的消息暂存
-  let fakeTimer = null;
   let tailTimer = null;
 
-  const FAKE_MODULES = [
-    "sqlalchemy.engine", "uvicorn.access", "celery.worker", "httpx", "redis.pool",
-    "gunicorn.error", "asyncio.loop", "django.db", "apscheduler", "pymysql.cursors",
-  ];
-
-  const FAKE_NOISE = [
-    "SELECT count(*) FROM t_order WHERE status = 1",
-    "cache hit ratio: 0.94 (hits=8123, misses=486)",
-    "heartbeat ok, workers=8, queue_lag=12ms",
-    "connection pool checkout: 3ms (pool_size=20)",
-    "GET /api/v1/health 200 OK 1.8ms",
-    "flush buffer to es index=logs-2026-12-30",
-    "task heartbeat acknowledged by broker",
-    "UPDATE session SET last_seen = now() WHERE expired = 0",
-    "gc pause 14ms (gen2 collections=2)",
-    "metrics scrape completed in 6ms",
-  ];
-
-  const FAKE_TESTS = [
-    "tests/test_auth.py::test_token_refresh",
-    "tests/test_order.py::test_create_order",
-    "tests/test_order.py::test_cancel_timeout",
-    "tests/test_cache.py::test_eviction_policy",
-    "tests/test_pay.py::test_callback_sign",
-    "tests/test_repo.py::test_query_pagination",
-    "tests/test_queue.py::test_retry_backoff",
-    "tests/test_api.py::test_rate_limit_header",
-  ];
+  const KIND_CLS = {
+    dim: "dim", plain: "", green: "lv-PASS", red: "lv-ERR",
+    yellow: "lv-WARN", cyan: "lv-cyan", purple: "mod", blue: "lv-INFO",
+  };
+  let lastAmb = 0;
+  let currentScenario = "sql";
+  let ambHistory = [];
 
   function nowStr() {
     const d = new Date();
@@ -139,51 +118,23 @@
     scrollBottom(forceScroll);
   }
 
-  function fakeTestLine() {
-    const t = FAKE_TESTS[Math.floor(Math.random() * FAKE_TESTS.length)];
-    const pct = Math.floor(Math.random() * 99);
-    const r = Math.random();
-    const status = r < 0.93 ? "PASSED" : (r < 0.98 ? "SKIPPED" : "XFAIL");
-    addLine([
-      t + " ",
-      { cls: "lv-PASS", text: status },
-      { cls: "dim", text: " [" + pct + "%]" },
-    ]);
+  function renderKindLines(lines, forceScroll) {
+    for (const ln of lines) {
+      if (ln.kind === "plain") addLine(ln.text, forceScroll);
+      else addLine([{ cls: KIND_CLS[ln.kind] || "", text: ln.text }], forceScroll);
+    }
   }
 
-  function fakeNoiseLine() {
-    const m = FAKE_MODULES[Math.floor(Math.random() * FAKE_MODULES.length)];
-    const body = FAKE_NOISE[Math.floor(Math.random() * FAKE_NOISE.length)];
-    const lv = Math.random() < 0.85 ? "INFO" : "DEBUG";
-    addLine([
-      { cls: "t", text: nowStr() },
-      " [",
-      { cls: lv === "INFO" ? "lv-INFO" : "lv-DEBUG", text: lv.padEnd(5) },
-      "] [",
-      { cls: "mod", text: m },
-      "] ",
-      { cls: "", text: body },
-    ]);
-  }
-
-  function emitOneFake() {
-    if (Math.random() < 0.55) fakeTestLine();
-    else fakeNoiseLine();
-  }
-
-  function scheduleFakeLogs() {
-    if (fakeTimer) clearTimeout(fakeTimer);
-    const loop = () => {
-      const delay = (cfg.fake_log_min_sec + Math.random() * (cfg.fake_log_max_sec - cfg.fake_log_min_sec)) * 1000;
-      fakeTimer = setTimeout(() => {
-        if (mode === "normal" && cfg.fake_log_enabled) {
-          const n = 1 + (Math.random() < 0.35 ? 1 : 0);
-          for (let i = 0; i < n; i++) emitOneFake();
-        }
-        loop();
-      }, delay);
-    };
-    loop();
+  function renderMessageLines(m, forceScroll) {
+    if (m.is_self && !cfg.show_self_sent) return;
+    if (m.lines && m.lines.length) {
+      for (const ln of m.lines) {
+        if (ln.kind === "plain") addLine(ln.text, forceScroll);
+        else addLine([{ cls: KIND_CLS[ln.kind] || "", text: ln.text }], forceScroll);
+      }
+    } else {
+      renderChatMessage(m, forceScroll);
+    }
   }
 
   function headerLines() {
@@ -229,6 +180,7 @@
       "  /u <序号>              : 切换到第 N 个会话（序号对应 /help 末尾列出的假测试文件）",
       "  /back [条数]           : 回看当前会话最近 N 条消息（默认 15，用于清屏后找回上下文）",
       "  /img                   : 把最近收到的图片链接复制到剪贴板（界面永远不内嵌显示图片）",
+      "  /scene [名字]           : 切换场景（sql / download / error / vite / pytest），不带参数自动切下一个",
       "  /demo                  : 开关本地演示消息（不连 QQ 也能测试聊天收发与所有老板键）",
     ];
     lines.forEach(s => addLine([{ cls: "lv-WARN", text: s }], true));
@@ -277,12 +229,18 @@
     mode = "tail";
     logEl.innerHTML = "";
     document.body.classList.add("tail");
-    addLine("$ kubectl logs -f deployment/order-worker --tail=50", true);
-    for (let i = 0; i < 30; i++) emitOneFake();
+    addLine("$ tail -f /var/log/dev-server.log", true);
+    for (let i = 0; i < 20; i++) {
+      const src = ambHistory.length ? ambHistory[i % ambHistory.length] : {kind: "dim", text: "streaming..."};
+      renderKindLines([src], true);
+    }
     tailTimer = setInterval(() => {
-      for (let i = 0; i < 2; i++) emitOneFake();
-      logEl.scrollTop = logEl.scrollHeight;
-    }, 450);
+      if (ambHistory.length) {
+        const ln = ambHistory[Math.floor(Math.random() * ambHistory.length)];
+        renderKindLines([ln], true);
+        scrollBottom(true);
+      }
+    }, 140);
   }
 
   function exitTail() {
@@ -352,7 +310,7 @@
        "    refactor: extract channel timeout config"].forEach(x => addLine(x, true));
     } else if (c.startsWith("pytest")) {
       addLine("============================= test session starts =============================", true);
-      for (let i = 0; i < 15; i++) fakeTestLine();
+      for (let i = 0; i < 15; i++) renderKindLines([{kind: "green", text: "tests/test_parameters.py::test_save_default PASSED [" + ((i+1)*5) + "%]"}], true);
       addLine([{ cls: "lv-PASS", text: "15 passed" }, { cls: "dim", text: " in 1.24s" }], true);
     } else if (c === "python --version" || c === "python -V") {
       addLine("Python 3.12.4", true);
@@ -406,8 +364,7 @@
     }
     activeSession = res.session_index;
     sessions = sessions.filter(s => s.index !== activeSession).concat([res.session]);
-    headerLines();
-    addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
+    addLine([{ cls: "dim", text: "---- running: " + sessionFakePath(activeSession) + " ----" }], true);
     if (optionalMsg) await sendToCurrent(optionalMsg);
   }
 
@@ -417,8 +374,16 @@
     const restRaw = raw.slice(cmd.length).trim();
 
     if (cmd === "/help") { renderHelp(); return; }
+    if (cmd === "/scene") {
+      const arg = (parts[1] || "").toLowerCase();
+      const r = await apiPost("/api/scenario", arg ? { name: arg } : { action: "next" });
+      currentScenario = r.scenario || currentScenario;
+      addLine([{ cls: "dim", text: `[scenario] switched -> ${r.scenario} (${r.label})` }], true);
+      return;
+    }
     if (cmd === "/clear" || cmd === "cls") {
-      await apiPost("/api/clear", {});
+      const c = await apiPost("/api/clear", {});
+      if (c.last_seq !== undefined) lastSeq = c.last_seq;
       logEl.innerHTML = "";
       headerLines();
       return;
@@ -447,10 +412,10 @@
     }
     if (cmd === "/back") {
       const n = Math.min(Math.max(parseInt(parts[1], 10) || 15, 1), 50);
-      const r = await fetch("/api/poll?after=0").then(x => x.json());
+      const r = await fetch("/api/poll?after=0&after_amb=999999999").then(x => x.json());
       const list = (r.messages || []).filter(m => activeSession < 0 || m.session_index === activeSession).slice(-n);
       addLine([{ cls: "dim", text: "---- recent buffer (" + list.length + ") ----" }], true);
-      list.forEach(m => renderChatMessage(m, true));
+      list.forEach(m => renderMessageLines(m, true));
       return;
     }
     if (cmd === "/img" || cmd === "/last-img") {
@@ -514,7 +479,8 @@
     if (e.altKey && (e.key === "c" || e.key === "C")) {
       e.preventDefault();
       if (mode === "locked") { logEl.innerHTML = ""; return; }
-      await apiPost("/api/clear", {});
+      const c = await apiPost("/api/clear", {});
+      if (c.last_seq !== undefined) lastSeq = c.last_seq;
       logEl.innerHTML = "";
       headerLines();
       return;
@@ -534,8 +500,7 @@
         ? (pos <= 0 ? sessions.length - 1 : pos - 1)
         : (pos < 0 || pos >= sessions.length - 1 ? 0 : pos + 1);
       activeSession = sessions[nextPos].index;
-      headerLines();
-      addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
+      addLine([{ cls: "dim", text: "---- running: " + sessionFakePath(activeSession) + " ----" }], true);
       return;
     }
     if (e.key === "Enter" && !e.isComposing) {
@@ -570,27 +535,29 @@
 
   async function pollLoop() {
     try {
-      const r = await fetch("/api/poll?after=" + lastSeq).then(x => x.json());
+      const r = await fetch("/api/poll?after=" + lastSeq + "&after_amb=" + lastAmb).then(x => x.json());
       if (r.ok) {
         lastSeq = r.last_seq;
+        lastAmb = r.last_amb !== undefined ? r.last_amb : lastAmb;
+        currentScenario = r.scenario || currentScenario;
         sessions = r.sessions || sessions;
+        for (const ln of (r.ambient || [])) ambHistory.push(ln);
+        if (ambHistory.length > 120) ambHistory = ambHistory.slice(-120);
+
         if (mode === "normal") {
-          let changed = false;
+          renderKindLines(r.ambient || [], false);
           for (const m of r.messages) {
             if (m.session_index === activeSession || (activeSession < 0 && m.session_index === 0)) {
-              renderChatMessage(m, false);
-              changed = true;
+              renderMessageLines(m, false);
             }
           }
-          if (changed) scrollBottom(false);
+          if ((r.messages || []).length || (r.ambient || []).length) scrollBottom(false);
         } else {
           for (const m of r.messages) hiddenBacklog.push(m);
           if (hiddenBacklog.length > 60) hiddenBacklog = hiddenBacklog.slice(-60);
         }
       }
-    } catch (_) {
-      // 后端短暂不可用静默忽略
-    }
+    } catch (_) {}
     setTimeout(pollLoop, 1000);
   }
 
@@ -599,14 +566,15 @@
     document.title = cfg.page_title;
     sessions = cfg.sessions || [];
     lastSeq = cfg.last_seq || 0;
+    lastAmb = cfg.last_amb || 0;
+    currentScenario = cfg.scenario || "sql";
     promptEl.textContent = fakePrompt();
     headerLines();
     if (sessions.length > 0) {
       activeSession = sessions[0].index;
       addLine([{ cls: "dim", text: "running: " + sessionFakePath(activeSession) }], true);
     }
-    addLine([{ cls: "dim", text: "conftest.py loaded. 输入 /help 查看快捷键，/demo 可无 QQ 本地试玩。" }], true);
-    scheduleFakeLogs();
+    addLine([{ cls: "dim", text: "engine ready (" + currentScenario + "). 输入 /help 看快捷键，/scene 切场景，/demo 试玩。" }], true);
     pollLoop();
     inp.focus();
   }
