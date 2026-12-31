@@ -258,6 +258,7 @@ class TerminalUI:
         self.qr_refresh_requested = False
         self.qr_try_auto = False
         self.auto_login_tried = False
+        self._qr_restore_uin = ""
         self.acct_items = []
         self.acct_sel = 0
         self.acct_msg = ""
@@ -704,6 +705,8 @@ class TerminalUI:
     def enter_acct_mode(self):
         """打开账号选择面板（需在 self.lock 内或外部均可，内部自行加锁绘制）。"""
         with self.lock:
+            restore_uin = getattr(self, "_qr_restore_uin", "") if self.mode == "qr" else ""
+            self._qr_restore_uin = ""
             self.mode = "acct"
             self.acct_msg = "正在读取本地已存账号与 QQ 免扫码快速登录列表..."
             self.acct_loading = True
@@ -711,6 +714,8 @@ class TerminalUI:
             sys.stdout.write("\x1b[r\x1b[2J\x1b[H\x1b[?25l")
             sys.stdout.flush()
             self.draw_acct_screen()
+        if restore_uin:
+            threading.Thread(target=self._restore_prev_account_worker, args=(restore_uin,), daemon=True).start()
         threading.Thread(target=self._fetch_accounts_worker, daemon=True).start()
 
     def exit_acct_mode(self, msg_lines=None):
@@ -975,59 +980,110 @@ class TerminalUI:
             self.write_lines([{"kind": "red", "text": f"[login] 获取账号列表失败：{e}"}], force=True)
 
     # ---------- 终端内嵌二维码登录 ----------
-    def enter_qr_mode(self, try_auto=True):
+    def enter_qr_mode(self, try_auto=False):
         self.mode = "qr"
         self.qr_try_auto = try_auto
         self.qr_refresh_requested = True
         self.qr_fetched_at = 0.0
-        self.qr_status_text = "正在连接本地后端，准备生成二维码（首次启动 NapCat 约需 5~10 秒）..."
+        self.qr_lines = []
+        self._qr_restore_uin = ""
+        self.qr_status_text = "正在准备全新二维码（若当前已有 QQ 在线，将自动重启 NapCat 到未登录态再出码，约 8~15 秒）..."
         sys.stdout.write("\x1b[r\x1b[2J\x1b[H\x1b[?25l")
         sys.stdout.flush()
         self.draw_qr_screen()
 
     def draw_qr_screen(self):
-        # 需在 self.lock 内调用
+        # 需在 self.lock 内调用；严格按行裁剪，防止终端行数不足时把底部提示行顶掉
         cols, rows = self.size()
-        self.cols, self.rows = cols, rows
+        cols = max(40, cols)
+        rows = max(10, rows)
+        max_w = max(20, cols - 2)
         out = ["\x1b[r\x1b[2J\x1b[H"]
-        header = "  [扫码登录] 用手机 QQ 扫码登录 NapCat（不影响当前官方 QQ）"
-        out.append("\x1b[1;1H" + "\x1b[97m" + header[:cols - 1] + RESET)
+        header = clip_w("  [扫码登录新账号] 手机 QQ 扫码登录（Esc 取消并恢复原账号）", max_w)
+        out.append("\x1b[1;1H\x1b[97m" + header + RESET + "\x1b[K")
+        # 二维码可用行区间：第 2 行到 rows-4 行（留出状态行 rows-2、提示行 rows-1、底栏 rows）
+        avail = max(1, rows - 5)
+        overflow_warn = ""
         if self.qr_lines:
             qh = len(self.qr_lines)
             qw = self.qr_qwidth
-            top_row = max(2, (rows - 3 - qh) // 2 + 1)
+            top_row = 2 if qh > avail else max(2, (rows - 3 - qh) // 2 + 1)
             left_col = max(1, (cols - qw) // 2 + 1)
-            for i, ln in enumerate(self.qr_lines[:max(1, rows - 4)]):
+            for i, ln in enumerate(self.qr_lines[:avail]):
                 r = top_row + i
                 if r >= rows - 2:
                     break
                 out.append(f"\x1b[{r};{left_col}H" + ln)
+            if qh > avail:
+                overflow_warn = f"二维码共需 {qh} 行，当前窗口仅 {rows} 行显示不全：请拉高 VS Code 终端面板后按 R 重绘！"
         else:
-            msg_row = max(3, rows // 2)
-            out.append(f"\x1b[{msg_row};3H\x1b[93m正在生成二维码，请稍候..." + RESET)
+            msg_row = max(3, min(rows - 4, rows // 2))
+            out.append(f"\x1b[{msg_row};2H\x1b[K\x1b[93m" + clip_w("  " + (self.qr_status_text or "正在生成二维码..."), max_w - 1) + RESET)
         sep_row = max(2, rows - 2)
-        status = self.qr_status_text[:cols - 3]
-        out.append(f"\x1b[{sep_row};1H\x1b[K\x1b[93m  状态: {status}" + RESET)
-        out.append(f"\x1b[{rows};1H\x1b[K\x1b[90m" + clip_w("  [R] 换新二维码   [A] 账号列表/免扫码选号   [Esc] 退出返回聊天", cols - 1) + RESET)
+        status = clip_w(self.qr_status_text, max_w - 4)
+        out.append(f"\x1b[{sep_row};1H\x1b[0m\x1b[K\x1b[93m  状态: {status}" + RESET)
+        hint_row = rows - 1
+        hint = overflow_warn or "  [R] 换新二维码   [A] 账号列表/免扫码选号   [Esc] 取消并返回聊天"
+        out.append(f"\x1b[{hint_row};1H\x1b[0m\x1b[K" + ("\x1b[91m" if overflow_warn else "\x1b[90m") + clip_w(hint, max_w) + RESET)
+        out.append(f"\x1b[{rows};1H\x1b[0m\x1b[K")
         sys.stdout.write("".join(out))
         sys.stdout.flush()
 
     def exit_qr_mode(self, msg_lines=None):
+        restore_uin = getattr(self, "_qr_restore_uin", "")
+        self._qr_restore_uin = ""
         self.mode = "normal"
+        self.qr_lines = []
+        self.qr_fetched_at = 0.0
+        self.qr_refresh_requested = False
+        try:
+            self.http_post("/api/login", {"action": "cancel_qr"}, timeout=2)  # 解除后端扫码独占态
+        except Exception:
+            pass
         sys.stdout.write("\x1b[r\x1b[?25h")
         self.cols, self.rows = self.size()
         sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
         self.wipe_screen(self.fake_boot_lines())
         if msg_lines:
             self.write_lines(msg_lines)
+        if restore_uin:
+            self.write_lines([{"kind": "dim", "text": f"[login] 已取消扫码，正在后台免扫码恢复之前在线的账号 {restore_uin}..."}], force=True)
+            threading.Thread(target=self._restore_prev_account_worker, args=(restore_uin,), daemon=True).start()
         self.draw_bottom(force=True)
+
+    def _restore_prev_account_worker(self, uin):
+        try:
+            r = self.http_post("/api/login", {"action": "switch", "uin": str(uin), "wait_sec": 30}, timeout=50)
+            b = self.http_get("/api/bootstrap", timeout=8)
+            with self.lock:
+                self.sessions = b.get("sessions", self.sessions)
+                self.last_seq = b.get("last_seq", self.last_seq)
+                self.unread = {}
+                self.active_session = self.sessions[0]["index"] if self.sessions else -1
+            if r.get("logged_in"):
+                line = {"kind": "green", "text": f"[login] 已恢复之前在线的账号：{r.get('nickname', '')}（{r.get('uin_masked', uin)}）。"}
+            else:
+                line = {"kind": "yellow", "text": f"[login] 恢复原账号未完成：{r.get('message', '')}（可按 /qr 在账号面板手动选号）"}
+        except Exception as e:
+            line = {"kind": "yellow", "text": f"[login] 恢复原账号请求异常：{str(e)[:50]}（可按 /qr 手动选号）"}
+        with self.lock:
+            if self.mode == "normal":
+                self.write_lines([line], force=True)
+                self.draw_bottom(force=True)
+            elif self.mode == "acct":
+                self.acct_msg = line["text"].replace("[login] ", "")[:90]
+                self.draw_acct_screen()
+        if self.mode == "acct":
+            self._fetch_accounts_worker()
 
     def _load_qr_matrix(self):
         with self.lock:
-            self.qr_status_text = "正在检查 NapCat 进程（未运行会自动拉起，约 4~10 秒）..."
+            self.qr_status_text = "正在准备 NapCat（如需切换扫码会先重启到未登录态，约 8~20 秒）..."
             self.draw_qr_screen()
-        r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": False, "refresh": True}, timeout=35)
+        r = self.http_post("/api/login", {"action": "ensure_qr", "open_image": False, "refresh": True, "force_switch": True}, timeout=60)
         with self.lock:
+            if r.get("restarted_from_uin"):
+                self._qr_restore_uin = str(r["restarted_from_uin"])
             self.qr_status_text = "已拿到响应，正在解码二维码矩阵..."
             self.draw_qr_screen()
         if r.get("logged_in"):
@@ -1037,8 +1093,8 @@ class TerminalUI:
         data = self.http_get_bytes("/api/qrcode.png", timeout=10)
         w, h, gray = qrterm.decode_png_gray(data)
         m = qrterm.extract_matrix(w, h, gray)
-        lines = qrterm.render_terminal_lines(m, quiet=4, max_width=120)
-        qw = len(m) + 8
+        lines = qrterm.render_terminal_lines(m, quiet=3, max_width=120)
+        qw = len(m) + 6
         return ("matrix", (lines, qw))
 
     def _finish_qr_login(self):
@@ -1046,10 +1102,11 @@ class TerminalUI:
             r = self.http_post("/api/login", {"action": "login"}, timeout=20)
             b = self.http_get("/api/bootstrap", timeout=8)
             with self.lock:
-                self.sessions = b.get("sessions", self.sessions)
+                self.sessions = b.get("sessions", r.get("sessions") or self.sessions)
                 self.last_seq = b.get("last_seq", self.last_seq)
-                if self.active_session < 0 and self.sessions:
-                    self.active_session = self.sessions[0]["index"]
+                self.last_amb = b.get("last_amb", self.last_amb)
+                self.unread = {}
+                self.active_session = self.sessions[0]["index"] if self.sessions else -1
             if r.get("ok"):
                 msg = f"扫码登录成功！已登录 {r.get('nickname', '')} ({r.get('uin_masked', '')})，已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友。该账号已记入免扫码列表，下次 /qr 可直接选号登录。按 Tab 选择会话。"
                 lines = [{"kind": "green", "text": "[login] " + msg}]
@@ -1058,6 +1115,7 @@ class TerminalUI:
         except Exception as e:
             lines = [{"kind": "yellow", "text": f"[login] 已登录，自动同步异常：{e}（稍后手动输 /login）"}]
         with self.lock:
+            self._qr_restore_uin = ""  # 扫码已成功，退出时不触发恢复原账号
             self.exit_qr_mode(lines)
 
     def startup_auto_login_worker(self):

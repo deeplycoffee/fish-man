@@ -56,7 +56,7 @@ def compute_build_id():
 
 
 BUILD_ID = compute_build_id()
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.6.1"
 
 
 # ---------------- 跨机器 NapCat 路径自动识别与 OneBot 配置自适配 ----------------
@@ -375,7 +375,8 @@ class BridgeState:
         self.friends = []
         self.login_info = {}
         self.account_uin = ""     # 当前内存会话/历史存档所属的 QQ 号
-        self._switch_lock = threading.RLock()  # 串行化账号切换，防并发切号互踩
+        self._switch_lock = threading.RLock()  # 串行化账号切换/扫码准备/自动登录，防并发互踩
+        self._qr_exclusive_until = 0.0         # 扫码页独占截止时间：期间禁止后台自动登录/改写 autoLoginAccount
         self.last_uin = self._load_last_uin()
         if self.last_uin and str(self.last_uin).isdigit():
             self._upsert_account_registry(str(self.last_uin), touch=False)
@@ -935,7 +936,7 @@ class BridgeState:
                 self._push_recall_notice(stype, sid, mid)
             return
         sid_ev = ev.get("self_id")
-        if sid_ev and (str(sid_ev) != self.last_uin or (self.account_uin and str(sid_ev) != self.account_uin)):
+        if sid_ev and not self._qr_exclusive_active() and (str(sid_ev) != self.last_uin or (self.account_uin and str(sid_ev) != self.account_uin)):
             try:
                 self.remember_uin(str(sid_ev))
             except Exception:
@@ -1094,7 +1095,7 @@ class BridgeState:
         if uin != self.account_uin:
             self.switch_account_storage(uin, nickname)
         # 同步到 NapCat 的自动登录账号设置（webui.json + 运行中的 WebUI 内存）
-        self.set_napcat_auto_login(uin)
+        self.set_napcat_auto_login(uin, force=True)
 
     def set_default_account(self, uin):
         """设置 fish-man 启动/无参免扫码默认恢复的账号（不传或空字符串则跟随最近登录账号）。"""
@@ -1109,7 +1110,12 @@ class BridgeState:
             self.set_napcat_auto_login(uin)
         return {"ok": True, "default_uin": uin}
 
-    def set_napcat_auto_login(self, uin):
+    def _qr_exclusive_active(self):
+        return time.time() < getattr(self, "_qr_exclusive_until", 0.0)
+
+    def set_napcat_auto_login(self, uin, force=False):
+        if self._qr_exclusive_active() and not force:
+            return  # 扫码页期间任何后台逻辑都不得改写 NapCat 自动登录目标
         uin = str(uin or "")
         if not uin:
             return
@@ -1326,6 +1332,7 @@ class BridgeState:
         - 当前已登录别的 QQ：先验证目标号有免扫码资格（没有则不碰当前在线状态），
           再无窗口重启 NapCat（携带 -q 目标号）完成免扫码切换。"""
         with self._switch_lock:
+            self._qr_exclusive_until = 0.0  # 明确切换账号优先于扫码独占态
             target = str(uin or "").strip()
             if not target or not target.isdigit():
                 return {"ok": False, "logged_in": False, "reason": "bad_uin",
@@ -1420,35 +1427,40 @@ class BridgeState:
                     "message": f"免扫码登录超时（{last_err or '凭证可能已过期'}），可按 S 扫码登录"}
 
     def try_quick_login(self, uin=None, wait_sec=15):
-        """免扫码快速登录：指定 uin 时直接切换/登录该账号；不传时恢复默认账号或最近登录账号。"""
-        target = str(uin or self.default_uin or self.last_uin or "").strip()
-        if uin:
-            return self.switch_to_account(target, wait_sec=max(wait_sec, 30))
+        """免扫码快速登录：指定 uin 时直接切换/登录该账号；不传时恢复默认账号或最近登录账号。
+        与切号、扫码准备共用 _switch_lock，并在扫码页独占期间拒绝后台自动登录。"""
+        with self._switch_lock:
+            if self._qr_exclusive_active():
+                return {"ok": False, "logged_in": False, "reason": "qr_exclusive_active",
+                        "message": "扫码登录页进行中，已暂停后台自动免扫码恢复"}
+            target = str(uin or self.default_uin or self.last_uin or "").strip()
+            if uin:
+                return self.switch_to_account(target, wait_sec=max(wait_sec, 30))
 
-        running = self.ensure_napcat_running(15)
-        if not running:
-            return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
-                    "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署，或在 config.local.json 中设置 napcat_dir"}
-        # 无参自动登录：如果当前已经有任意账号在线，直接复用当前在线账号（不重启打断）
-        try:
-            st = self.check_qq_login_status()
-            if st.get("isLogin"):
-                cur_uin = self._current_logged_uin() or target
-                if cur_uin:
-                    self.remember_uin(cur_uin)
-                try:
-                    info, groups, friends = self.sync_directory()
-                    return {"ok": True, "logged_in": True, "already": True, "method": "already",
-                            "group_count": len(groups), "friend_count": len(friends),
-                            "nickname": info.get("nickname", "")}
-                except Exception:
-                    return {"ok": True, "logged_in": True, "already": True, "method": "already"}
-        except Exception:
-            pass
-        if not target:
-            return {"ok": False, "logged_in": False, "reason": "no_saved_account",
-                    "message": "还没有保存过登录账号，请扫码一次（之后会记住并自动登录）"}
-        return self.switch_to_account(target, wait_sec=max(wait_sec, 20))
+            running = self.ensure_napcat_running(15)
+            if not running:
+                return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
+                        "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署，或在 config.local.json 中设置 napcat_dir"}
+            # 无参自动登录：如果当前已经有任意账号在线，直接复用当前在线账号（不重启打断）
+            try:
+                st = self.check_qq_login_status()
+                if st.get("isLogin"):
+                    cur_uin = self._current_logged_uin() or target
+                    if cur_uin:
+                        self.remember_uin(cur_uin)
+                    try:
+                        info, groups, friends = self.sync_directory()
+                        return {"ok": True, "logged_in": True, "already": True, "method": "already",
+                                "group_count": len(groups), "friend_count": len(friends),
+                                "nickname": info.get("nickname", "")}
+                    except Exception:
+                        return {"ok": True, "logged_in": True, "already": True, "method": "already"}
+            except Exception:
+                pass
+            if not target:
+                return {"ok": False, "logged_in": False, "reason": "no_saved_account",
+                        "message": "还没有保存过登录账号，请扫码一次（之后会记住并自动登录）"}
+            return self.switch_to_account(target, wait_sec=max(wait_sec, 20))
 
     def _tcp_open(self, host, port, timeout=1.2):
         try:
@@ -1481,6 +1493,90 @@ class BridgeState:
         nd = self.cfg.get("napcat_dir", "")
         p = os.path.join(nd, "cache", "qrcode.png")
         return p if os.path.exists(p) else ""
+
+    def prepare_qr_login(self):
+        """开启扫码独占期并串行执行二维码准备，杜绝后台自动登录/重启并发抢回旧号。"""
+        with self._switch_lock:
+            self._qr_exclusive_until = time.time() + 300.0
+            return self._prepare_qr_login_impl()
+
+    def _prepare_qr_login_impl(self):
+        """为「扫码登录新账号」准备全新二维码。
+        NapCat 在已有 QQ 在线时会拒绝 RefreshQRcode（QQ Is Logined）；因此若当前有号在线，
+        先保存会话并临时清空 webui.json autoLoginAccount（防止重启后自动登回旧号），
+        再无窗口重启 NapCat 到未登录态，主动刷新并等待新的 qrcode.png 写入完成。"""
+        prev_uin = ""
+        restarted = False
+        running = bool(self.napcat_webui_info().get("reachable"))
+        if not running:
+            running = self.ensure_napcat_running(20)
+            if not running:
+                return {"ok": False, "running": False, "has_qrcode": False, "qrcode_url": None,
+                        "message": "未找到或未能启动 NapCat：可先运行 python setup_napcat.py 自动部署"}
+
+        is_login = False
+        try:
+            is_login = bool(self.check_qq_login_status().get("isLogin"))
+        except Exception:
+            is_login = bool(self.login_info)
+        if is_login:
+            prev_uin = self._current_logged_uin()
+            try:
+                self.persist_sessions()
+            except Exception:
+                pass
+            # 只改磁盘 webui.json：进程马上会被停掉，重启后 WebUI 不会自动登录旧账号
+            try:
+                wpath = os.path.join(self.cfg.get("napcat_dir", ""), "config", "webui.json")
+                wcfg = json.load(open(wpath, "r", encoding="utf-8")) if os.path.exists(wpath) else {}
+                wcfg["autoLoginAccount"] = ""
+                with open(wpath, "w", encoding="utf-8") as f:
+                    json.dump(wcfg, f, ensure_ascii=False, indent=4)
+            except Exception:
+                pass
+            try:
+                self._kill_napcat_process(wait_sec=10)
+            except Exception:
+                pass
+            self._last_napcat_spawn = 0.0
+            running = self.ensure_napcat_running(wait_sec=25, quick_uin="")
+            restarted = True
+            if not running:
+                return {"ok": False, "running": False, "has_qrcode": False, "qrcode_url": None,
+                        "restarted": True, "restarted_from_uin": prev_uin,
+                        "message": "为扫码重启 NapCat 超时，请按 R 重试（之前的账号可回账号面板免扫码恢复）"}
+
+        raw_qp = os.path.join(self.cfg.get("napcat_dir", ""), "cache", "qrcode.png")
+        before_mt = os.path.getmtime(raw_qp) if os.path.isfile(raw_qp) else 0
+        refreshed = False
+        if running:
+            try:
+                rj = self.webui_api("/api/QQLogin/RefreshQRcode", {}, timeout=15)
+                refreshed = (rj or {}).get("code") == 0
+            except Exception:
+                refreshed = False
+
+        qp = ""
+        grace_deadline = time.time() + 5.0  # 极端情况下 mtime 未变也接受现有文件兜底，绝不无限等待
+        deadline = grace_deadline + 3.0
+        while running and time.time() < deadline:
+            if os.path.isfile(raw_qp) and os.path.getsize(raw_qp) > 100:
+                mt = os.path.getmtime(raw_qp)
+                if not refreshed or mt != before_mt or time.time() >= grace_deadline:
+                    qp = raw_qp
+                    break
+            time.sleep(0.3)
+
+        msg = "二维码已就绪" if qp else (
+            "NapCat 已启动但二维码尚未生成（可能正在初始化登录服务），请按 R 刷新" if running
+            else "NapCat 未运行"
+        )
+        return {
+            "ok": bool(qp), "running": running, "logged_in": False,
+            "restarted": restarted, "restarted_from_uin": prev_uin, "refreshed": refreshed,
+            "has_qrcode": bool(qp), "qrcode_url": "/api/qrcode.png" if qp else None,
+            "webui_url": self.napcat_webui_info()["url"], "message": msg,
+        }
 
     def webui_api(self, endpoint, payload=None, timeout=10):
         info = self.napcat_webui_info()
@@ -2227,6 +2323,10 @@ class Handler(BaseHTTPRequestHandler):
                 res = STATE.set_default_account(str(body.get("uin") or ""))
                 self._send_json(res)
                 return
+            if action == "cancel_qr":
+                STATE._qr_exclusive_until = 0.0
+                self._send_json({"ok": True})
+                return
             if action == "auto_login":
                 res = STATE.try_quick_login(uin=body.get("uin"), wait_sec=int(body.get("wait_sec", 15)))
                 if res.get("logged_in") or res.get("ok"):
@@ -2274,6 +2374,19 @@ class Handler(BaseHTTPRequestHandler):
                                  "has_qrcode": bool(STATE.qr_image_path()), "webui_url": STATE.napcat_webui_info()["url"]})
                 return
             if action == "ensure_qr":
+                if body.get("force_switch"):
+                    try:
+                        r = STATE.prepare_qr_login()
+                        if r.get("has_qrcode") and body.get("open_image", True):
+                            try:
+                                os.startfile(STATE.qr_image_path())
+                            except Exception:
+                                pass
+                        self._send_json(r)
+                    except Exception as e:
+                        self._send_json({"ok": False, "running": False, "has_qrcode": False,
+                                         "qrcode_url": None, "message": f"准备二维码异常：{e}"})
+                    return
                 if STATE.login_info or STATE.cfg.get("_login_confirmed"):
                     try:
                         j0 = STATE.call_onebot("/get_login_info", {})
@@ -2310,6 +2423,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "webui_url": STATE.napcat_webui_info()["url"], "message": msg})
                 return
             try:
+                STATE._qr_exclusive_until = 0.0  # 扫码登录成功进入同步阶段，解除扫码独占
                 prov = STATE.ensure_onebot_provisioned(hot_apply=True)
                 # 先拿到当前登录 uin 并切换本地存储上下文，再同步通讯录，避免串号到上一账号的存档
                 try:

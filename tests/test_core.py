@@ -680,7 +680,7 @@ class MultiAccountTests(unittest.TestCase):
 
     def _quiet_bridge(self):
         b = IsolatedBridge(self.tmpdir.name)
-        b.set_napcat_auto_login = lambda u: None
+        b.set_napcat_auto_login = lambda u, force=False: None
         return b
 
     def test_multi_account_registry_and_legacy_state_compat(self):
@@ -916,6 +916,157 @@ class MultiAccountTests(unittest.TestCase):
     def test_cmd_catalog_qr_aliases(self):
         names = [m["cmd"] for m in tui.compute_cmd_matches("/acc")]
         self.assertIn("/qr", names)
+
+    def test_prepare_qr_login_online_restarts_and_clears_autologin(self):
+        d = self.tmpdir.name
+        ndir = os.path.join(d, "napcat")
+        os.makedirs(os.path.join(ndir, "config"))
+        os.makedirs(os.path.join(ndir, "cache"))
+        wpath = os.path.join(ndir, "config", "webui.json")
+        with open(wpath, "w", encoding="utf-8") as f:
+            json.dump({"host": "127.0.0.1", "port": 6099, "token": "t", "autoLoginAccount": "1357991837"}, f)
+        raw_qp = os.path.join(ndir, "cache", "qrcode.png")
+        with open(raw_qp, "wb") as f:
+            f.write(b"old_png_bytes_" * 20)
+
+        b = self._quiet_bridge()
+        b.cfg["napcat_dir"] = ndir
+        state = {"isLogin": True, "killed": 0, "q_args": []}
+        try:
+            b.napcat_webui_info = lambda: {"reachable": True, "url": "http://127.0.0.1:6099/webui?token=t", "host": "127.0.0.1", "port": 6099}
+            b.check_qq_login_status = lambda: {"isLogin": state["isLogin"], "loginPhase": "ready" if state["isLogin"] else "waiting_qrcode"}
+            b._current_logged_uin = lambda: "1357991837"
+
+            def fake_kill(wait_sec=10):
+                state["killed"] += 1
+                state["isLogin"] = False
+                return True
+
+            def fake_ensure(wait_sec=20, quick_uin=""):
+                state["q_args"].append(quick_uin)
+                return True
+
+            def fake_webui(ep, payload=None, timeout=10):
+                if ep.endswith("RefreshQRcode"):
+                    # 模拟新二维码写入（确保 mtime 变化）
+                    time.sleep(0.02)
+                    with open(raw_qp, "wb") as wf:
+                        wf.write(b"fresh_new_qr_png_bytes_" * 20)
+                    return {"code": 0, "data": {"qrcodeurl": "https://example/qr"}}
+                return {"code": 0, "data": {}}
+
+            b._kill_napcat_process = fake_kill
+            b.ensure_napcat_running = fake_ensure
+            b.webui_api = fake_webui
+            r = b.prepare_qr_login()
+            self.assertTrue(r["ok"], r)
+            self.assertTrue(r["restarted"])
+            self.assertEqual(r["restarted_from_uin"], "1357991837")
+            self.assertEqual(state["killed"], 1)
+            self.assertEqual(state["q_args"], [""])  # 重启不能带 -q，否则又把旧号登回去
+            with open(wpath, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["autoLoginAccount"], "")
+        finally:
+            b.hist_store.close()
+
+    def test_prepare_qr_login_offline_does_not_restart(self):
+        ndir = os.path.join(self.tmpdir.name, "napcat")
+        os.makedirs(os.path.join(ndir, "config"))
+        os.makedirs(os.path.join(ndir, "cache"))
+        with open(os.path.join(ndir, "config", "webui.json"), "w", encoding="utf-8") as f:
+            json.dump({"host": "127.0.0.1", "port": 6099, "token": "t", "autoLoginAccount": ""}, f)
+        raw_qp = os.path.join(ndir, "cache", "qrcode.png")
+
+        b = self._quiet_bridge()
+        b.cfg["napcat_dir"] = ndir
+        try:
+            b.napcat_webui_info = lambda: {"reachable": True, "url": "u", "host": "127.0.0.1", "port": 6099}
+            b.check_qq_login_status = lambda: {"isLogin": False, "loginPhase": "waiting_qrcode"}
+            b._kill_napcat_process = lambda wait_sec=10: (_ for _ in ()).throw(AssertionError("offline 不应杀进程"))
+
+            def fake_webui(ep, payload=None, timeout=10):
+                with open(raw_qp, "wb") as wf:
+                    wf.write(b"qr_bytes_" * 30)
+                return {"code": 0}
+
+            b.webui_api = fake_webui
+            r = b.prepare_qr_login()
+            self.assertTrue(r["ok"])
+            self.assertFalse(r["restarted"])
+            self.assertEqual(r["restarted_from_uin"], "")
+        finally:
+            b.hist_store.close()
+
+    def test_qr_exclusive_blocks_background_autologin_and_state_writes(self):
+        b = self._quiet_bridge()
+        b.cfg["napcat_dir"] = os.path.join(self.tmpdir.name, "no_webui_dir")
+        os.makedirs(os.path.join(b.cfg["napcat_dir"], "config"))
+        calls = {"ensure": 0}
+        b.ensure_napcat_running = lambda *a, **kw: calls.__setitem__("ensure", calls["ensure"] + 1) or True
+        try:
+            b._qr_exclusive_until = time.time() + 60
+            r = b.try_quick_login()
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["reason"], "qr_exclusive_active")
+            self.assertEqual(calls["ensure"], 0)  # 独占期内不触发任何 NapCat 拉起/自动登录
+
+            server.BridgeState.set_napcat_auto_login(b, "111111")
+            self.assertFalse(os.path.exists(os.path.join(b.cfg["napcat_dir"], "config", "webui.json")))
+
+            b.handle_onebot_event({
+                "post_type": "message", "message_type": "group", "group_id": 12345,
+                "user_id": 999, "self_id": 222222, "message_id": 1, "time": int(time.time()),
+                "sender": {"nickname": "路人"}, "message": [{"type": "text", "data": {"text": "hi"}}],
+            })
+            self.assertNotEqual(b.last_uin, "222222")  # 扫码页期间不被别的 self_id 改自动登录目标
+
+            b._qr_exclusive_until = 0.0
+            server.BridgeState.set_napcat_auto_login(b, "111111")
+            wpath = os.path.join(b.cfg["napcat_dir"], "config", "webui.json")
+            self.assertTrue(os.path.isfile(wpath))
+        finally:
+            b.hist_store.close()
+
+    def test_tui_cancel_qr_restores_previous_account(self):
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.mode = "qr"
+        ui._qr_restore_uin = "1357991837"
+        spawned = []
+
+        class DummyThread:
+            def __init__(self, target=None, args=(), daemon=None, **kw):
+                self.target = target
+                self.args = args
+                spawned.append((target, args))
+
+            def start(self):
+                pass
+
+        orig_out = sys.stdout
+        orig_thread = tui.threading.Thread
+        sys.stdout = io.StringIO()
+        tui.threading.Thread = DummyThread
+        try:
+            ui.exit_qr_mode()
+            self.assertEqual(ui.mode, "normal")
+            self.assertEqual(ui._qr_restore_uin, "")
+            targets = [t for (t, a) in spawned if t == ui._restore_prev_account_worker]
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(spawned[0][1], ("1357991837",))
+
+            # 扫码成功后退出不应触发恢复原账号
+            spawned.clear()
+            ui.mode = "qr"
+            ui._qr_restore_uin = "1357991837"
+            ui.http_post = lambda path, body, timeout=10: {"ok": True, "nickname": "新号", "uin_masked": "123****456"}
+            ui.http_get = lambda path, timeout=10: {"sessions": [{"index": 0, "type": "group", "id": 1, "fake_path": "tests/test_auth.py", "title": "测试群"}], "last_seq": 10}
+            ui._finish_qr_login()
+            self.assertEqual(ui.mode, "normal")
+            self.assertEqual(len(spawned), 0)
+            self.assertEqual(ui.active_session, 0)
+        finally:
+            tui.threading.Thread = orig_thread
+            sys.stdout = orig_out
 
 
 if __name__ == "__main__":
