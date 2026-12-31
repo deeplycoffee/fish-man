@@ -8,7 +8,7 @@
 - **Tab 会话管理器**：`[置顶]` + QQ 最近活跃排序（`/get_recent_contact` 校准并显示活跃时间）、`[未读N]` 与 `[有人@你]` 黄色徽标及预览、打字筛选；`Ctrl+R` 一键同步群/好友。
 - **本地 SQLite 历史存档**：收发消息自动落盘合并远端缓存；**群友撤回原话保留并标「已撤回」**；支持 `/search` 全文搜索、自动清理与 WAL 收缩。
 - **被 @ 提醒与表情**：被 `@` 时上方多出黄色 `WARN` 日志提醒；直接发 Unicode emoji，支持 `/face` 发 244 种 QQ 原生小黄脸、收表情自动映射 emoji。
-- **登录与老板键**：`/qr` 多账号选择面板免扫码切换（各自独立会话与历史存档）+ 终端内扫码（`/qr scan`）；`Esc` 一秒切到假 pytest 报错 + 假 CMD 警戒终端；支持保护群二次确认、`/recall` 撤回、`/status` 健康自检；NapCat 单实例防弹窗。
+- **登录与老板键**：`/qr` 多账号选择面板免扫码切换（各自独立会话与历史存档）+ 终端内扫码（`/qr scan`）；`Esc` 一秒切到假 pytest 报错 + 假 CMD 警戒终端；支持保护群二次确认、`/recall` 撤回、`/status` 健康自检；NapCat 单实例防弹窗；断线自愈（后端被外部杀掉自动拉起并重同步序号、NapCat 掉线自动免扫码恢复、发送异步不卡键盘且失败退回原文）。
 
 **English TL;DR:** `fish-man` disguises QQ group/direct chats (via NapCat OneBot 11) as realistic server terminal logs inside VS Code's integrated terminal. Chat bodies stay plain white (4-char nicknames) in the exact same log template as surrounding weighted logs (mostly plain/gray INFO & HTTP access logs, sparse yellow WARN, very rare red ERROR). Features a **Tab session picker** (pinning, activity-order sorting with timestamps, unread and @me badges), **SQLite local archive** (recalled messages keep their original text marked as recalled, full-text `/search`), **terminal-embedded QR login** with auto quick-login recovery, `/` command autocomplete, emoji & native QQ stickers, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 

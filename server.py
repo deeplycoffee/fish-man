@@ -56,7 +56,7 @@ def compute_build_id():
 
 
 BUILD_ID = compute_build_id()
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 
 
 # ---------------- 跨机器 NapCat 路径自动识别与 OneBot 配置自适配 ----------------
@@ -1441,22 +1441,26 @@ class BridgeState:
             if not running:
                 return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
                         "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署，或在 config.local.json 中设置 napcat_dir"}
-            # 无参自动登录：如果当前已经有任意账号在线，直接复用当前在线账号（不重启打断）
-            try:
-                st = self.check_qq_login_status()
-                if st.get("isLogin"):
-                    cur_uin = self._current_logged_uin() or target
-                    if cur_uin:
-                        self.remember_uin(cur_uin)
-                    try:
-                        info, groups, friends = self.sync_directory()
-                        return {"ok": True, "logged_in": True, "already": True, "method": "already",
-                                "group_count": len(groups), "friend_count": len(friends),
-                                "nickname": info.get("nickname", "")}
-                    except Exception:
-                        return {"ok": True, "logged_in": True, "already": True, "method": "already"}
-            except Exception:
-                pass
+            # 无参自动登录：NapCat 刚拉起时 WebUI 已可访问但 QQ 内核自登可能还要几秒，
+            # 先给最多 12 秒宽限轮询看是否有任意账号正在上线；有则直接复用，绝不打断去切别的号。
+            grace_deadline = time.time() + 12.0
+            while time.time() < grace_deadline:
+                try:
+                    st = self.check_qq_login_status()
+                    if st.get("isLogin"):
+                        cur_uin = self._current_logged_uin() or target
+                        if cur_uin:
+                            self.remember_uin(cur_uin)
+                        try:
+                            info, groups, friends = self.sync_directory()
+                            return {"ok": True, "logged_in": True, "already": True, "method": "already",
+                                    "group_count": len(groups), "friend_count": len(friends),
+                                    "nickname": info.get("nickname", "")}
+                        except Exception:
+                            return {"ok": True, "logged_in": True, "already": True, "method": "already"}
+                except Exception:
+                    pass
+                time.sleep(1.0)
             if not target:
                 return {"ok": False, "logged_in": False, "reason": "no_saved_account",
                         "message": "还没有保存过登录账号，请扫码一次（之后会记住并自动登录）"}
@@ -1679,8 +1683,16 @@ class BridgeState:
                     cmd = [node_exe, index_js]
                     if quick_uin and str(quick_uin).isdigit():
                         cmd += ["-q", str(quick_uin)]
-                    subprocess.Popen(cmd, cwd=node_dir, creationflags=flags,
-                                     stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True, env=env)
+                    try:
+                        # 优先尝试脱离外层 Job Object，避免终端/运行器回收时把 NapCat 一并杀掉
+                        try:
+                            proc = subprocess.Popen(cmd, cwd=node_dir, creationflags=flags | 0x01000000,
+                                                    stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True, env=env)
+                        except Exception:
+                            proc = subprocess.Popen(cmd, cwd=node_dir, creationflags=flags,
+                                                    stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True, env=env)
+                    finally:
+                        logf.close()
                     self._last_napcat_spawn = time.time()
                 except Exception:
                     return False
@@ -1767,8 +1779,8 @@ class BridgeState:
             j = json.loads(body)
         except ValueError:
             raise RuntimeError("NapCat 返回了非 JSON 内容，请检查 HTTP 服务端地址")
-        if isinstance(j, dict) and j.get("retcode") not in (0, None):
-            raise RuntimeError(f"NapCat 发送失败 retcode={j.get('retcode')} {j.get('wording', '')}")
+        if isinstance(j, dict) and (j.get("retcode") not in (0, None) or j.get("status") == "failed"):
+            raise RuntimeError(f"NapCat 请求失败 retcode={j.get('retcode')} {j.get('wording') or j.get('message') or ''}".strip())
         return j
 
     def send_message(self, stype, sid, text, faces=None):

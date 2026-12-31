@@ -237,6 +237,13 @@ class TerminalUI:
         self.menu_sel = 0          # / 指令补全菜单选中下标
         self.menu_closed = False   # 本次输入用 Esc 收起菜单后为 True，再次编辑输入自动恢复
         self._menu_drawn_h = 0     # 上一次绘制菜单占用的行数（用于高度变化时清理残影与调整滚动区）
+        # 断线自愈与状态巡检状态
+        self._bridge_down_notified = False
+        self._heal_lock = threading.Lock()
+        self._last_heal_ts = 0.0
+        self._last_status_check = 0.0
+        self._last_napcat_heal_ts = 0.0
+        self._napcat_offline_notified = False
 
         self.mode = "normal"  # normal | locked | tail
         self.blind = False
@@ -1375,6 +1382,10 @@ class TerminalUI:
             lines = r.get("lines") or []
         except Exception:
             lines = []
+            with self.lock:
+                if self.mode == "normal":
+                    self.write_lines([{"kind": "dim", "text": "[bridge] 本地后端暂未连接，历史拉取暂缓；后台正在自动恢复连接..."}], force=True)
+            self._start_bridge_heal()
         with self.lock:
             if self.mode == "normal" and lines:
                 self.write_lines(lines, force=True)
@@ -1684,18 +1695,59 @@ class TerminalUI:
         self._post_send({"session_index": self.active_session, "text": caption, "faces": face_ids})
 
     def _post_send(self, payload, confirm=False):
-        body = dict(payload)
+        """锁外异步投递：绝不卡键盘线程；断连先自动拉起后端补发一次，仍失败则把原文退回输入框。"""
+        threading.Thread(target=self._post_send_worker, args=(dict(payload), confirm), daemon=True).start()
+
+    def _post_send_worker(self, body, confirm):
         if confirm:
             body["confirm"] = True
+        r = None
+        conn_err = ""
         try:
             r = self.http_post("/api/send", body, timeout=12)
+        except Exception as e:
+            conn_err = str(e)
+
+        if r is None:
+            # 第一次连不上：可能本地后端刚被杀/重启，先尝试自动拉起并补发一次
+            ok_heal = False
+            try:
+                ok_heal = ensure_backend(self.base_url)
+            except Exception:
+                ok_heal = False
+            if ok_heal:
+                try:
+                    self._resync_after_reconnect(silent=True)
+                    r = self.http_post("/api/send", body, timeout=15)
+                    self._bridge_down_notified = False
+                except Exception as e:
+                    conn_err = str(e)
+
+        with self.lock:
+            if r is None:
+                self._restore_input_text(str(body.get("text", "")))
+                self.write_lines([{
+                    "kind": "red",
+                    "text": f"[delivery error] 发送未成功（本地桥接未连接，已尝试自动拉起）：{clip_w(conn_err, 60)}。原文已退回输入框，稍后按回车重发",
+                }], force=True)
+                return
             if r.get("need_confirm"):
-                self.pending_confirm = {"payload": payload, "ts": time.time()}
+                self.pending_confirm = {"payload": body, "ts": time.time()}
                 self.write_lines([{"kind": "yellow", "text": f"[保护确认] {r.get('error', '该群在保护名单中')}。确认请直接按一次空回车（或输 /yes），输入其它内容取消。"}], force=True)
             elif r.get("ok") is False:
-                self.write_lines([{"kind": "red", "text": f"[delivery error] 发送失败：{r.get('error', '')}"}], force=True)
-        except Exception:
-            self.write_lines([{"kind": "red", "text": "[delivery error] 发送失败：NapCat HTTP 服务端未连接（检查 127.0.0.1:3000）"}], force=True)
+                self._restore_input_text(str(body.get("text", "")))
+                err = str(r.get("error", "未知原因"))
+                self.write_lines([{"kind": "red", "text": f"[delivery error] 发送失败：{err}（原文已退回输入框，可直接重发或 /qr 检查登录）"}], force=True)
+
+    def _restore_input_text(self, text):
+        if not text:
+            return
+        # 仅当输入框当前为空时退回原文，避免覆盖用户已经新打的字；否则附到末尾提示用户
+        if not self.inp.text.strip():
+            self.inp.insert(text)
+        elif text not in self.inp.text:
+            self.inp.insert(" " + text if not self.inp.text.endswith(" ") else text)
+        self.draw_bottom(force=True)
 
     def set_session(self, idx):
         if any(s["index"] == idx for s in self.sessions):
@@ -1716,12 +1768,102 @@ class TerminalUI:
         self.wipe_screen(self.fake_boot_lines())
 
     # ---------- 后台轮询 ----------
+    def _resync_after_reconnect(self, silent=False):
+        """后端重启/替换后 seq 会重置：重新拉 bootstrap 序号，并补回当前会话最近历史，避免永远收不到后续消息。"""
+        try:
+            b = self.http_get("/api/bootstrap", timeout=5)
+            with self.lock:
+                self.sessions = b.get("sessions", self.sessions)
+                self.last_seq = b.get("last_seq", 0)
+                self.last_amb = b.get("last_amb", 0)
+                if self.active_session < 0 and self.sessions:
+                    self.active_session = self.sessions[0]["index"]
+                cur_idx = self.active_session
+            if cur_idx >= 0:
+                h = self.http_post("/api/history", {"session_index": cur_idx, "count": 15}, timeout=15)
+                lines = h.get("lines") or []
+                with self.lock:
+                    if lines and self.mode == "normal":
+                        self.write_lines(lines, force=True)
+            return True
+        except Exception:
+            return False
+
+    def _start_bridge_heal(self):
+        """后台串行拉起后端并触发 NapCat 免扫码自检（带锁与冷却，绝不并发轰炸）。"""
+        with self.lock:
+            if not self._heal_lock.acquire(blocking=False):
+                return
+        def _run():
+            try:
+                ensure_backend(self.base_url)
+            except Exception:
+                pass
+            finally:
+                self._last_heal_ts = time.time()
+                self._heal_lock.release()
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _check_napcat_alive_worker(self):
+        """每 20 秒由 poll_worker 触发一次：NapCat 进程被杀或掉线时自动免扫码恢复（扫码/切号界面不打扰）。"""
+        try:
+            st = self.http_get("/api/status", timeout=6)
+        except Exception:
+            return
+        if st.get("logged_in"):
+            self._napcat_offline_notified = False
+            return
+        # 未登录：尊重扫码页/账号面板独占，不在此自动抢登
+        if self.mode in ("qr", "acct") or self.stop_event.is_set():
+            return
+        now = time.time()
+        if now - self._last_napcat_heal_ts < 120.0:
+            return
+        self._last_napcat_heal_ts = now
+        if not self._napcat_offline_notified:
+            self._napcat_offline_notified = True
+            with self.lock:
+                if self.mode == "normal":
+                    self.write_lines([{"kind": "yellow", "text": "[bridge] 检测到 QQ/NapCat 未在线，正在后台尝试免扫码恢复（若需扫码会提示）..."}], force=True)
+        try:
+            r = self.http_post("/api/login", {"action": "auto_login", "wait_sec": 15}, timeout=45)
+            if r.get("logged_in"):
+                self._napcat_offline_notified = False
+                with self.lock:
+                    if self.mode == "normal":
+                        self.write_lines([{"kind": "dim", "text": "[bridge] QQ 已自动恢复在线，正在同步会话..."}], force=True)
+                try:
+                    self.http_post("/api/login", {"action": "login"}, timeout=20)
+                except Exception:
+                    pass
+                self._resync_after_reconnect(silent=True)
+            elif r.get("need_qr") or r.get("reason") in ("quick_login_rejected", "quick_login_timeout"):
+                with self.lock:
+                    if self.mode == "normal":
+                        self.write_lines([{"kind": "yellow", "text": f"[bridge] 免扫码恢复未成功（{r.get('message', '凭证失效')}），可输 /qr 选号或扫码"}], force=True)
+        except Exception:
+            pass
+
     def poll_worker(self):
         while not self.stop_event.is_set():
             try:
                 read_idx = self.active_session if self.mode == "normal" else -1
                 r = self.http_get(f"/api/poll?after={self.last_seq}&after_amb={self.last_amb}&read_idx={read_idx}", timeout=3)
                 if r.get("ok"):
+                    recovered = self._bridge_down_notified
+                    # 后端若被重启或被另一实例替换，其内部 seq 会变小：必须重新同步游标，否则永久漏消息
+                    if r.get("last_seq", 0) < self.last_seq:
+                        self._resync_after_reconnect(silent=True)
+                        with self.lock:
+                            self._bridge_down_notified = False
+                        continue
+                    if recovered:
+                        with self.lock:
+                            self._bridge_down_notified = False
+                        if self.mode == "normal":
+                            self.write_lines([{"kind": "dim", "text": "[bridge] 连接已恢复，正在补载当前会话最近消息..."}], force=True)
+                        self._resync_after_reconnect(silent=True)
+                        continue
                     self.last_seq = r["last_seq"]
                     self.last_amb = r.get("last_amb", self.last_amb)
                     self.sessions = r.get("sessions", self.sessions)
@@ -1749,8 +1891,22 @@ class TerminalUI:
                             self.rebuild_picker_items(draw=True)
                         else:
                             self.hidden_count += len(r.get("messages", []))
+                    now_t = time.time()
+                    if now_t - self._last_status_check > 20.0:
+                        self._last_status_check = now_t
+                        threading.Thread(target=self._check_napcat_alive_worker, daemon=True).start()
             except Exception:
-                pass
+                with self.lock:
+                    first_notice = not self._bridge_down_notified
+                    self._bridge_down_notified = True
+                if first_notice and self.mode == "normal":
+                    try:
+                        self.write_lines([{"kind": "yellow", "text": "[bridge] 本地桥接进程未响应，已启动自动拉起（期间发的消息会自动补发/退回）..."}], force=True)
+                    except Exception:
+                        pass
+                now_t = time.time()
+                if now_t - self._last_heal_ts > 15.0:
+                    self._start_bridge_heal()
             self.stop_event.wait(1.0)
 
     def tail_worker(self):
@@ -2243,9 +2399,17 @@ def ensure_backend(base_url, force_restart=False):
     log_path = os.path.join(BASE_DIR, "server.log")
     try:
         logf = open(log_path, "ab")
-        subprocess.Popen([sys.executable, os.path.join(BASE_DIR, "server.py")],
-                         cwd=BASE_DIR, creationflags=flags,
-                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
+        try:
+            cmd = [sys.executable, os.path.join(BASE_DIR, "server.py")]
+            try:
+                # 尝试脱离外层 Job Object，避免关闭其它终端或运行器清理时把后端一并强杀
+                subprocess.Popen(cmd, cwd=BASE_DIR, creationflags=flags | 0x01000000,
+                                 stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
+            except Exception:
+                subprocess.Popen(cmd, cwd=BASE_DIR, creationflags=flags,
+                                 stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True)
+        finally:
+            logf.close()
     except Exception:
         return False
     for _ in range(40):

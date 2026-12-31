@@ -1069,5 +1069,111 @@ class MultiAccountTests(unittest.TestCase):
             sys.stdout = orig_out
 
 
+class ReliabilityTests(unittest.TestCase):
+    def _make_ui(self):
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.cols, ui.rows = 100, 30
+        ui._out = []
+        ui.write_lines = lambda lines, force=False: ui._out.extend(lines)
+        ui.draw_bottom = lambda force=False: None
+        return ui
+
+    def test_post_send_is_nonblocking(self):
+        ui = self._make_ui()
+        ui.active_session = 0
+        import threading as _th
+        started = _th.Event()
+
+        def slow_post(path, body, timeout=12):
+            started.set()
+            time.sleep(1.5)
+            return {"ok": True}
+
+        ui.http_post = slow_post
+        t0 = time.time()
+        ui.send_text("hello")
+        elapsed = time.time() - t0
+        self.assertLess(elapsed, 0.3, "send_text must not block keyboard thread")
+        self.assertTrue(started.wait(2.0))
+
+    def test_post_send_heals_backend_and_retries(self):
+        ui = self._make_ui()
+        ui.active_session = 0
+        calls = []
+
+        def flaky_post(path, body, timeout=12):
+            calls.append(path)
+            if path == "/api/history":
+                return {"lines": []}
+            if len(calls) == 1:
+                raise OSError("connection refused")
+            return {"ok": True}
+
+        ui.http_post = flaky_post
+        orig_ensure = tui.ensure_backend
+        tui.ensure_backend = lambda base, force_restart=False: True
+        try:
+            ui._post_send_worker({"session_index": 0, "text": "补发我"}, confirm=False)
+        finally:
+            tui.ensure_backend = orig_ensure
+        self.assertEqual(calls, ["/api/send", "/api/send"] if "/api/history" not in calls else calls)
+        self.assertIn("/api/send", calls)
+        self.assertEqual(calls.count("/api/send"), 2)
+        self.assertEqual(ui.inp.text, "")  # 成功则不残留原文
+
+    def test_post_send_persistent_failure_restores_text(self):
+        ui = self._make_ui()
+        ui.active_session = 0
+        ui.http_post = lambda path, body, timeout=12: (_ for _ in ()).throw(OSError("still down"))
+        orig_ensure = tui.ensure_backend
+        tui.ensure_backend = lambda base, force_restart=False: False
+        try:
+            ui._post_send_worker({"session_index": 0, "text": "别弄丢这句"}, confirm=False)
+        finally:
+            tui.ensure_backend = orig_ensure
+        self.assertEqual(ui.inp.text, "别弄丢这句")
+        self.assertTrue(any("发送未成功" in x.get("text", "") for x in ui._out if isinstance(x, dict)))
+
+    def test_resync_after_reconnect_resets_seq_cursor(self):
+        ui = self._make_ui()
+        ui.last_seq = 999  # 旧后端已积累的大游标
+        ui.last_amb = 888
+        ui.active_session = 2
+
+        def fake_get(path, timeout=10):
+            return {"sessions": [{"index": 2, "fake_path": "tests/test_inventory.py"}], "last_seq": 3, "last_amb": 1}
+
+        ui.http_get = fake_get
+        ui.http_post = lambda path, body, timeout=10: {"lines": [{"kind": "plain", "text": "hist"}]}
+        ok = ui._resync_after_reconnect()
+        self.assertTrue(ok)
+        self.assertEqual(ui.last_seq, 3)
+        self.assertEqual(ui.last_amb, 1)
+        self.assertTrue(any(x.get("text") == "hist" for x in ui._out if isinstance(x, dict)))
+
+    def test_call_onebot_raises_on_status_failed(self):
+        b = IsolatedBridge(tempfile.mkdtemp())
+        b.cfg["onebot_http_url"] = "http://127.0.0.1:9"
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"status": "failed", "retcode": 0, "message": "bad target"}).encode("utf-8")
+
+        orig_open = server.LOCAL_OPENER.open
+        server.LOCAL_OPENER.open = lambda req, timeout=10: FakeResp()
+        try:
+            with self.assertRaises(RuntimeError):
+                b.call_onebot("/send_group_msg", {})
+        finally:
+            server.LOCAL_OPENER.open = orig_open
+            b.hist_store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
