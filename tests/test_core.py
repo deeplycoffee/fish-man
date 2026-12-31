@@ -641,7 +641,7 @@ class PortabilityTests(unittest.TestCase):
             b.napcat_webui_info = lambda: {"reachable": True, "host": "127.0.0.1", "port": 16099, "token": "t", "url": "http://127.0.0.1:16099/webui?token=t"}
             merged_net = server.merge_onebot_network({}, 13000, "http://127.0.0.1:18765/onebot", "")
 
-            def fake_webui(ep, payload=None):
+            def fake_webui(ep, payload=None, timeout=10):
                 calls.append(ep)
                 if ep.endswith("GetConfig"):
                     return {"code": 0, "data": merged_net}
@@ -669,6 +669,253 @@ class PortabilityTests(unittest.TestCase):
         import setup_napcat
         self.assertTrue(setup_napcat.ASSET_FULL.endswith(".zip"))
         self.assertTrue(os.path.isfile(os.path.join(setup_napcat.BASE_DIR, "setup_napcat.py")))
+
+
+class MultiAccountTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _quiet_bridge(self):
+        b = IsolatedBridge(self.tmpdir.name)
+        b.set_napcat_auto_login = lambda u: None
+        return b
+
+    def test_multi_account_registry_and_legacy_state_compat(self):
+        d = self.tmpdir.name
+        with open(os.path.join(d, "login_state.json"), "w", encoding="utf-8") as f:
+            json.dump({"last_uin": "111111", "updated_at": 1.0}, f)  # 旧版单账号格式
+        b = self._quiet_bridge()
+        try:
+            self.assertEqual(server.BridgeState._load_last_uin(b), "111111")
+            b.remember_uin("111111", "号A")
+            b.remember_uin("222222", "号B")
+            with open(os.path.join(d, "login_state.json"), encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["last_uin"], "222222")
+            self.assertEqual(saved["accounts"]["111111"]["nickname"], "号A")
+            self.assertEqual(saved["accounts"]["222222"]["nickname"], "号B")
+
+            b.set_default_account("111111")
+            self.assertEqual(b.default_uin, "111111")
+            with open(os.path.join(d, "login_state.json"), encoding="utf-8") as f:
+                saved2 = json.load(f)
+            self.assertEqual(saved2["default_uin"], "111111")
+            # 账号列表合并本地保存的昵称（无网络 NapCat 不可达也能展示本地保存项）
+            b.ensure_napcat_running = lambda wait_sec=20, quick_uin="": False
+            lst = b.list_login_accounts()
+            uins = {x["uin"]: x for x in lst["accounts"]}
+            self.assertIn("111111", uins)
+            self.assertTrue(uins["111111"]["is_default"])
+            self.assertEqual(uins["222222"]["nickname"], "号B")
+        finally:
+            b.hist_store.close()
+
+    def test_account_storage_isolation_sessions_pins_history(self):
+        d = self.tmpdir.name
+        b = self._quiet_bridge()
+        try:
+            b.remember_uin("111111", "号A")
+            idx_a = b.ensure_session("group", 1001)
+            b.pinned_keys.add("group:1001")
+            b.push_message("group", 1001, 8888, "张三", "A号专属历史消息", msg_id="ma1")
+            b.persist_sessions()
+
+            b.remember_uin("222222", "号B")
+            self.assertEqual(b.account_uin, "222222")
+            self.assertEqual(len(b.sessions), 0)  # 看不到 A 号的会话列表
+            self.assertEqual(b.pinned_keys, set())
+            self.assertEqual(b.hist_store.query("group", 1001, 10), [])  # 看不到 A 号的历史存档
+
+            b.ensure_session("group", 2002)
+            b.push_message("group", 2002, 9999, "李四", "B号专属历史消息", msg_id="mb1")
+            b.persist_sessions()
+
+            # 切回 A 号：会话、置顶、历史全部原样恢复，且没有 B 号数据混入
+            b.remember_uin("111111")
+            self.assertEqual(b.account_uin, "111111")
+            self.assertIn("group:1001", b.pinned_keys)
+            self.assertTrue(any(s["id"] == 1001 for s in b.sessions))
+            self.assertFalse(any(s["id"] == 2002 for s in b.sessions))
+            rows_a = b.hist_store.query("group", 1001, 10)
+            self.assertEqual(len(rows_a), 1)
+            self.assertEqual(rows_a[0]["text"], "A号专属历史消息")
+            self.assertTrue(os.path.isfile(os.path.join(d, "history_111111.db")))
+            self.assertTrue(os.path.isfile(os.path.join(d, "history_222222.db")))
+            self.assertTrue(os.path.isfile(os.path.join(d, "session_state_111111.json")))
+        finally:
+            b.hist_store.close()
+
+    def _stub_napcat_online_env(self, b, initial_cur_uin):
+        state = {"logged_in": bool(initial_cur_uin), "cur_uin": initial_cur_uin or "", "killed": 0, "q_args": [], "sq_calls": []}
+
+        def fake_ensure(wait_sec=20, quick_uin=""):
+            if quick_uin:
+                state["q_args"].append(str(quick_uin))
+                state["cur_uin"] = str(quick_uin)
+                state["logged_in"] = True  # 模拟 -q 参数启动后自动快速登录成功
+            return True
+
+        def fake_kill(wait_sec=10):
+            state["killed"] += 1
+            state["logged_in"] = False
+            state["cur_uin"] = ""
+            return True
+
+        def fake_status():
+            return {"isLogin": state["logged_in"], "loginPhase": "ready" if state["logged_in"] else "waiting_qrcode"}
+
+        def fake_webui(ep, payload=None, timeout=10):
+            if ep.endswith("SetQuickLogin"):
+                state["sq_calls"].append(dict(payload or {}))
+                state["cur_uin"] = str((payload or {}).get("uin"))
+                state["logged_in"] = True
+                return {"code": 0}
+            if ep.endswith("GetQQLoginInfo"):
+                return {"code": 0, "data": {"uin": state["cur_uin"]}}
+            return {"code": 0, "data": {}}
+
+        def fake_call_onebot(ep, payload, timeout=6):
+            if ep.endswith("get_login_info"):
+                return {"data": {"user_id": int(state["cur_uin"]), "nickname": "昵称" + state["cur_uin"][-2:]}}
+            if ep.endswith("get_group_list"):
+                return {"data": [{"group_id": 1001, "group_name": "测试群"}]}
+            if ep.endswith("get_friend_list"):
+                return {"data": [{"user_id": 8888, "nickname": "好友甲"}]}
+            return {"data": {}}
+
+        b.ensure_napcat_running = fake_ensure
+        b.ensure_onebot_provisioned = lambda hot_apply=True, extra_uins=None: {"ok": True}
+        b.check_qq_login_status = fake_status
+        b.webui_api = fake_webui
+        b.call_onebot = fake_call_onebot
+        b._kill_napcat_process = fake_kill
+        return state
+
+    def test_switch_to_already_online_account_does_not_restart(self):
+        b = self._quiet_bridge()
+        try:
+            st = self._stub_napcat_online_env(b, "111111")
+            b._get_quick_login_map = lambda: {"111111": {"uin": "111111", "nickName": "昵称11", "isQuickLogin": True}}
+            r = b.switch_to_account("111111", wait_sec=3)
+            self.assertTrue(r["logged_in"])
+            self.assertTrue(r.get("already"))
+            self.assertEqual(st["killed"], 0)
+            self.assertEqual(st["q_args"], [])
+            self.assertEqual(b.account_uin, "111111")
+        finally:
+            b.hist_store.close()
+
+    def test_switch_expired_target_keeps_current_online_account(self):
+        b = self._quiet_bridge()
+        try:
+            st = self._stub_napcat_online_env(b, "111111")
+            b._get_quick_login_map = lambda: {"111111": {"uin": "111111", "isQuickLogin": True}}
+            r = b.switch_to_account("333333", wait_sec=3)
+            self.assertFalse(r["ok"])
+            self.assertTrue(r.get("need_qr"))
+            self.assertEqual(st["killed"], 0)  # 目标无免扫码凭证时绝不动当前在线号
+            self.assertTrue(st["logged_in"])
+            self.assertEqual(st["cur_uin"], "111111")
+        finally:
+            b.hist_store.close()
+
+    def test_switch_different_online_account_restarts_with_quick_uin(self):
+        b = self._quiet_bridge()
+        try:
+            st = self._stub_napcat_online_env(b, "111111")
+            b._get_quick_login_map = lambda: {
+                "111111": {"uin": "111111", "nickName": "号A", "isQuickLogin": True},
+                "222222": {"uin": "222222", "nickName": "号B", "isQuickLogin": True},
+            }
+            r = b.switch_to_account("222222", wait_sec=8)
+            self.assertTrue(r["logged_in"], r)
+            self.assertEqual(r["method"], "switch_restart")
+            self.assertEqual(st["killed"], 1)
+            self.assertEqual(st["q_args"], ["222222"])
+            self.assertEqual(b.account_uin, "222222")
+            self.assertTrue(r.get("sessions") is not None)
+            self.assertEqual(r["group_count"], 1)
+        finally:
+            b.hist_store.close()
+
+    def test_switch_when_logged_out_calls_setquicklogin_directly(self):
+        b = self._quiet_bridge()
+        try:
+            st = self._stub_napcat_online_env(b, "")
+            b._get_quick_login_map = lambda: {"222222": {"uin": "222222", "nickName": "号B", "isQuickLogin": True}}
+            r = b.switch_to_account("222222", wait_sec=5)
+            self.assertTrue(r["logged_in"])
+            self.assertEqual(r["method"], "quick_login")
+            self.assertEqual(st["killed"], 0)
+            self.assertEqual(st["sq_calls"], [{"uin": "222222"}])
+            self.assertEqual(b.account_uin, "222222")
+        finally:
+            b.hist_store.close()
+
+    def test_switch_detects_desktop_qq_account_conflict_fast(self):
+        b = self._quiet_bridge()
+        try:
+            st = self._stub_napcat_online_env(b, "")
+            # 模拟 QQ 内核冲突：loginError 立即返回“无法重复登录”，且二维码也带新 url（不能误判为可继续扫码）
+            b.check_qq_login_status = lambda: {
+                "isLogin": False, "loginPhase": "waiting_qrcode",
+                "loginError": "当前账号(222222)已登录,无法重复登录",
+            }
+            b._submit_set_quick_login = lambda target: None
+            b._get_quick_login_map = lambda: {"222222": {"uin": "222222", "nickName": "号B", "isQuickLogin": True}}
+            t0 = time.time()
+            r = b.switch_to_account("222222", wait_sec=30)
+            self.assertLess(time.time() - t0, 5.0)
+            self.assertFalse(r["ok"])
+            self.assertEqual(r["reason"], "account_conflict")
+            self.assertEqual(r["conflict_uin"], "222222")
+            self.assertFalse(r["need_qr"])
+            self.assertEqual(r["message"], "检测到官方QQ已登录, 请关闭")
+        finally:
+            b.hist_store.close()
+
+    def test_provision_extra_uins_creates_account_specific_config(self):
+        nhome = os.path.join(self.tmpdir.name, "napcat")
+        server.provision_onebot_config_files(nhome, 3000, "http://127.0.0.1:8765/onebot", extra_uins=["778899"])
+        p = os.path.join(nhome, "config", "onebot11_778899.json")
+        self.assertTrue(os.path.isfile(p))
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        net = d["network"]
+        self.assertEqual(net["httpServers"][0]["port"], 3000)
+        self.assertEqual(net["httpClients"][0]["url"], "http://127.0.0.1:8765/onebot")
+
+    def test_tui_account_picker_keys_and_qr_entry(self):
+        ui = tui.TerminalUI("http://127.0.0.1:1")
+        ui.acct_items = [
+            {"uin": "111111", "nickname": "号A", "is_quick_login": True},
+            {"uin": "222222", "nickname": "号B", "is_quick_login": True},
+        ]
+        ui.mode = "acct"
+        orig_out = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            self.assertIsNone(ui.handle_acct_key("<DOWN>"))
+            self.assertEqual(ui.acct_sel, 1)
+            self.assertEqual(ui.handle_acct_key("\r"), "acct_switch:222222")
+            self.assertEqual(ui.handle_acct_key("1"), "acct_switch:111111")
+            self.assertEqual(ui.acct_sel, 0)
+            self.assertEqual(ui.handle_acct_key("d"), "acct_default:111111")
+            self.assertIsNone(ui.handle_acct_key("s"))  # S 进入扫码页
+            self.assertEqual(ui.mode, "qr")
+            self.assertFalse(ui.qr_try_auto)
+            ui.mode = "acct"
+            ui.handle_acct_key("\x1b")  # Esc 直接回正常聊天
+            self.assertEqual(ui.mode, "normal")
+        finally:
+            sys.stdout = orig_out
+
+    def test_cmd_catalog_qr_aliases(self):
+        names = [m["cmd"] for m in tui.compute_cmd_matches("/acc")]
+        self.assertIn("/qr", names)
 
 
 if __name__ == "__main__":

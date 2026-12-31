@@ -56,7 +56,7 @@ def compute_build_id():
 
 
 BUILD_ID = compute_build_id()
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 
 
 # ---------------- 跨机器 NapCat 路径自动识别与 OneBot 配置自适配 ----------------
@@ -196,8 +196,9 @@ def merge_onebot_network(full_cfg, http_port, callback_url, token=""):
     return out
 
 
-def provision_onebot_config_files(napcat_home, http_port, callback_url, token=""):
+def provision_onebot_config_files(napcat_home, http_port, callback_url, token="", extra_uins=None):
     """把 OneBot HTTP 服务端与上报地址写进 NapCat 配置文件（首次冷启动即生效），并禁用多进程弹窗。
+    extra_uins 可传入目标账号 QQ 号，确保切号/首登时按账号的 onebot11_<uin>.json 也已就绪。
     只有内容真的变化时才写盘，避免频繁改 mtime。返回写入/更新的文件路径列表。"""
     cfg_dir = os.path.join(napcat_home, "config")
     os.makedirs(cfg_dir, exist_ok=True)
@@ -234,6 +235,12 @@ def provision_onebot_config_files(napcat_home, http_port, callback_url, token=""
                     targets.append(p)
     except Exception:
         pass
+    for u in (extra_uins or []):
+        u = str(u or "").strip()
+        if u.isdigit():
+            p = os.path.join(cfg_dir, f"onebot11_{u}.json")
+            if p not in targets:
+                targets.append(p)
 
     default_tpl = {
         "network": {
@@ -367,7 +374,10 @@ class BridgeState:
         self.groups = []
         self.friends = []
         self.login_info = {}
+        self.account_uin = ""     # 当前内存会话/历史存档所属的 QQ 号
+        self._switch_lock = threading.RLock()  # 串行化账号切换，防并发切号互踩
         self.last_uin = self._load_last_uin()
+        self.default_uin = str(self._read_login_state_dict().get("default_uin") or "")
         self.unread_counts = {}   # session_index -> 未读消息数
         self.mention_counts = {}  # session_index -> 被@次数（进入会话即清零）
         self.last_msgs = {}       # session_index -> 最近一条消息摘要
@@ -380,10 +390,14 @@ class BridgeState:
         self.ambient_running = False
         self.ambient_thread = None
 
-        # 本地 SQLite 历史存档
-        hdb = cfg.get("history_db", "history.db")
-        hdb_path = hdb if (hdb == ":memory:" or os.path.isabs(hdb)) else os.path.join(BASE_DIR, hdb)
-        self.hist_store = HistoryStore(hdb_path, max_rows=cfg.get("history_max_rows", 50000),
+        # 本地 SQLite 历史存档（按账号隔离：history_<uin>.db；未识别账号前用默认 history.db）
+        self.account_uin = str(self.last_uin or "")
+        self._legacy_migrated = False
+        if self.account_uin:
+            self._migrate_legacy_account_files(self.account_uin)
+            self._legacy_migrated = True
+        self.hist_store = HistoryStore(self._account_db_path(self.account_uin),
+                                      max_rows=cfg.get("history_max_rows", 50000),
                                       max_age_days=cfg.get("history_max_days", 30))
 
         saved_sessions = self._read_saved_sessions()
@@ -568,9 +582,58 @@ class BridgeState:
     def _session_state_path(self):
         return os.path.join(BASE_DIR, "session_state.json")
 
+    def _session_state_path_for(self, uin):
+        uin = str(uin or "").strip()
+        base = self._session_state_path()
+        if uin:
+            return os.path.join(os.path.dirname(base), f"session_state_{uin}.json")
+        return base
+
+    def _account_db_path(self, uin):
+        hdb = str(self.cfg.get("history_db", "history.db"))
+        if hdb == ":memory:":
+            return ":memory:"
+        base_abs = hdb if os.path.isabs(hdb) else os.path.join(BASE_DIR, hdb)
+        uin = str(uin or "").strip()
+        if uin:
+            return os.path.join(os.path.dirname(base_abs), f"history_{uin}.db")
+        return base_abs
+
+    def _migrate_legacy_account_files(self, uin):
+        """首次启用按账号存储时，把旧的 session_state.json / history.db 无损迁移一份到当前账号名下（不删原文件）。"""
+        uin = str(uin or "").strip()
+        if not uin:
+            return
+        try:
+            legacy_sp = self._session_state_path()
+            per_sp = self._session_state_path_for(uin)
+            if per_sp != legacy_sp and not os.path.exists(per_sp) and os.path.exists(legacy_sp):
+                shutil.copy2(legacy_sp, per_sp)
+        except Exception:
+            pass
+        try:
+            hdb = str(self.cfg.get("history_db", "history.db"))
+            if hdb == ":memory:":
+                return
+            legacy_db = hdb if os.path.isabs(hdb) else os.path.join(BASE_DIR, hdb)
+            new_db = self._account_db_path(uin)
+            if new_db != legacy_db and not os.path.exists(new_db) and os.path.isfile(legacy_db):
+                import sqlite3
+                src = sqlite3.connect(legacy_db, timeout=5)
+                try:
+                    dst = sqlite3.connect(new_db, timeout=5)
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+        except Exception:
+            pass
+
     def _read_state_file(self):
         try:
-            with open(self._session_state_path(), "r", encoding="utf-8") as f:
+            with open(self._session_state_path_for(getattr(self, "account_uin", "")), "r", encoding="utf-8") as f:
                 saved = json.load(f)
             return saved if isinstance(saved, dict) else {}
         except Exception:
@@ -593,7 +656,7 @@ class BridgeState:
             lm = lm_map.get(f"{s['type']}:{s['id']}")
             if isinstance(lm, dict) and lm.get("ts"):
                 self.last_msgs[s["index"]] = lm
-            if lm.get("msg_id") and lm.get("self_ts"):
+            if isinstance(lm, dict) and lm.get("msg_id") and lm.get("self_ts"):
                 self.last_self_msg[s["index"]] = lm["msg_id"]
         pins = saved.get("pinned")
         if isinstance(pins, list):
@@ -614,10 +677,11 @@ class BridgeState:
                 "last_msgs": by_key,
                 "pinned": sorted(self.pinned_keys),
             }
-            tmp = self._session_state_path() + ".tmp"
+            sp = self._session_state_path_for(getattr(self, "account_uin", ""))
+            tmp = sp + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp, self._session_state_path())
+            os.replace(tmp, sp)
         except Exception:
             pass
 
@@ -869,7 +933,7 @@ class BridgeState:
                 self._push_recall_notice(stype, sid, mid)
             return
         sid_ev = ev.get("self_id")
-        if sid_ev and str(sid_ev) != self.last_uin:
+        if sid_ev and (str(sid_ev) != self.last_uin or (self.account_uin and str(sid_ev) != self.account_uin)):
             try:
                 self.remember_uin(str(sid_ev))
             except Exception:
@@ -916,30 +980,132 @@ class BridgeState:
     def _login_state_file(self):
         return os.path.join(BASE_DIR, "login_state.json")
 
-    def _load_last_uin(self):
+    def _read_login_state_dict(self):
         try:
             p = self._login_state_file()
             if os.path.exists(p):
-                d = json.load(open(p, "r", encoding="utf-8"))
-                return str(d.get("last_uin") or "")
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                return d if isinstance(d, dict) else {}
         except Exception:
             pass
-        return ""
+        return {}
 
-    def remember_uin(self, uin):
+    def _write_login_state_dict(self, d):
+        try:
+            tmp = self._login_state_file() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self._login_state_file())
+        except Exception:
+            pass
+
+    def _load_last_uin(self):
+        return str(self._read_login_state_dict().get("last_uin") or "")
+
+    def _upsert_account_registry(self, uin, nickname="", touch=True):
         uin = str(uin or "").strip()
         if not uin or not uin.isdigit():
             return
-        changed = (uin != self.last_uin)
-        self.last_uin = uin
-        if changed or not os.path.exists(self._login_state_file()):
+        d = self._read_login_state_dict()
+        accts = d.get("accounts") if isinstance(d.get("accounts"), dict) else {}
+        prev = accts.get(uin) if isinstance(accts.get(uin), dict) else {}
+        nick = str(nickname or prev.get("nickname") or "")
+        need_write = (
+            d.get("last_uin") != uin
+            or uin not in accts
+            or prev.get("nickname", "") != nick
+            or not os.path.exists(self._login_state_file())
+        )
+        last_login = float(prev.get("last_login") or 0)
+        if touch:
+            last_login = time.time()
+            if time.time() - float(prev.get("last_login") or 0) > 5.0:
+                need_write = True
+        entry = {"uin": uin, "nickname": nick, "last_login": last_login}
+        accts[uin] = entry
+        d["accounts"] = accts
+        d["last_uin"] = uin
+        d["updated_at"] = time.time()
+        if need_write:
+            self._write_login_state_dict(d)
+
+    def switch_account_storage(self, uin, nickname=""):
+        """把内存会话列表、未读/置顶/最近消息、目录缓存和 SQLite 历史库切换到指定账号专属存储。
+        不同 QQ 号之间互不串会话、互不串历史存档；每个账号重启后仍能恢复自己的会话列表。"""
+        uin = str(uin or "").strip()
+        if not uin or not uin.isdigit():
+            return False
+        with self.lock:
+            if self.account_uin == uin:
+                return False
+            # 1) 持久化旧账号会话状态并关闭旧库
+            if self.account_uin:
+                try:
+                    self._save_session_state_locked()
+                except Exception:
+                    pass
             try:
-                with open(self._login_state_file(), "w", encoding="utf-8") as f:
-                    json.dump({"last_uin": uin, "updated_at": time.time()}, f)
+                self.hist_store.close()
             except Exception:
                 pass
+
+            # 2) 清空所有账号相关内存态，防止切号后串群、串历史
+            self.sessions = []
+            self._session_seq = 0
+            self.groups = []
+            self.friends = []
+            self.login_info = {}
+            self.unread_counts = {}
+            self.mention_counts = {}
+            self.last_msgs = {}
+            self.last_self_msg = {}
+            self.pinned_keys = set()
+            self.messages.clear()
+            self.recent_sent.clear()
+            self._last_rc_sync = 0.0
+            self.account_uin = uin
+
+            # 3) 打开该账号自己的历史库（绝不重复迁移别的账号的旧 history.db）
+            self.hist_store = HistoryStore(self._account_db_path(uin),
+                                          max_rows=self.cfg.get("history_max_rows", 50000),
+                                          max_age_days=self.cfg.get("history_max_days", 30))
+
+            # 4) 恢复该账号上次保存的会话列表与置顶/摘要
+            for item in self._read_saved_sessions():
+                try:
+                    t = item.get("type", "group")
+                    tid = int(item.get("id", 0))
+                    if tid and t in ("group", "private"):
+                        self._ensure_session_locked(t, tid)
+                except Exception:
+                    pass
+            self._load_session_state()
+            return True
+
+    def remember_uin(self, uin, nickname=""):
+        uin = str(uin or "").strip()
+        if not uin or not uin.isdigit():
+            return
+        self.last_uin = uin
+        self._upsert_account_registry(uin, nickname, touch=True)
+        if uin != self.account_uin:
+            self.switch_account_storage(uin, nickname)
         # 同步到 NapCat 的自动登录账号设置（webui.json + 运行中的 WebUI 内存）
         self.set_napcat_auto_login(uin)
+
+    def set_default_account(self, uin):
+        """设置 fish-man 启动/无参免扫码默认恢复的账号（不传或空字符串则跟随最近登录账号）。"""
+        uin = str(uin or "").strip()
+        if uin and not uin.isdigit():
+            return {"ok": False, "message": "QQ 号格式不正确"}
+        d = self._read_login_state_dict()
+        d["default_uin"] = uin
+        self._write_login_state_dict(d)
+        self.default_uin = uin
+        if uin:
+            self.set_napcat_auto_login(uin)
+        return {"ok": True, "default_uin": uin}
 
     def set_napcat_auto_login(self, uin):
         uin = str(uin or "")
@@ -969,23 +1135,303 @@ class BridgeState:
         j = self.webui_api("/api/QQLogin/CheckLoginStatus")
         return (j or {}).get("data") or {}
 
+    def _get_quick_login_map(self):
+        """从 NapCat WebUI 获取支持免扫码快速登录的账号映射 {uin: item}。优先用带昵称的 New 接口。"""
+        quick_map = {}
+        try:
+            rj = self.webui_api("/api/QQLogin/GetQuickLoginListNew", {})
+            if rj and rj.get("code") == 0 and isinstance(rj.get("data"), list):
+                for it in rj["data"]:
+                    if isinstance(it, dict) and str(it.get("uin") or "").isdigit():
+                        u = str(it["uin"])
+                        # NapCat 列表可能混有 isQuickLogin=False 的项，统一按字段过滤（字段缺失视为 True）
+                        if it.get("isQuickLogin", True):
+                            quick_map[u] = it
+        except Exception:
+            pass
+        if not quick_map:
+            try:
+                rj = self.webui_api("/api/QQLogin/GetQuickLoginList", {})
+                if rj and rj.get("code") == 0 and isinstance(rj.get("data"), list):
+                    for u in rj["data"]:
+                        u = str(u or "").strip()
+                        if u.isdigit():
+                            quick_map[u] = {"uin": u, "nickName": "", "isQuickLogin": True}
+            except Exception:
+                pass
+        return quick_map
+
+    def _current_logged_uin(self):
+        """获取当前已登录的 QQ 号（优先走 WebUI 内核信息，避免 OneBot 端口尚未起来时拿不到）。"""
+        try:
+            rj = self.webui_api("/api/QQLogin/GetQQLoginInfo", {})
+            d = (rj or {}).get("data") or {}
+            u = str(d.get("uin") or d.get("user_id") or "").strip()
+            if u.isdigit():
+                return u
+        except Exception:
+            pass
+        try:
+            info_j = self.call_onebot("/get_login_info", {}, timeout=4)
+            u = str((info_j.get("data") or {}).get("user_id") or "").strip()
+            return u if u.isdigit() else ""
+        except Exception:
+            return ""
+
+    def list_login_accounts(self):
+        """合并本地多账号记忆库与 NapCat 实时免扫码列表，供 TUI 选号界面展示。"""
+        running = self.ensure_napcat_running(15)
+        quick_map = self._get_quick_login_map() if running else {}
+        is_login = False
+        cur_uin = ""
+        if running:
+            try:
+                st = self.check_qq_login_status()
+                is_login = bool(st.get("isLogin"))
+            except Exception:
+                pass
+            if is_login:
+                cur_uin = self._current_logged_uin()
+
+        d = self._read_login_state_dict()
+        saved_accts = d.get("accounts") if isinstance(d.get("accounts"), dict) else {}
+        default_uin = str(d.get("default_uin") or self.default_uin or "")
+        last_uin = str(d.get("last_uin") or self.last_uin or "")
+
+        all_uins = set(saved_accts.keys()) | set(quick_map.keys())
+        for extra in (last_uin, default_uin, cur_uin):
+            if extra and extra.isdigit():
+                all_uins.add(extra)
+
+        items = []
+        for u in all_uins:
+            if not str(u).isdigit():
+                continue
+            u = str(u)
+            sav = saved_accts.get(u) or {}
+            q = quick_map.get(u) or {}
+            nick = q.get("nickName") or sav.get("nickname") or ""
+            is_online = bool(is_login and cur_uin and u == cur_uin)
+            items.append({
+                "uin": u,
+                "nickname": nick,
+                "is_quick_login": bool(u in quick_map) or is_online,
+                "is_auto_login": bool(q.get("isAutoLogin")),
+                "online": is_online,
+                "is_default": bool(default_uin and u == default_uin),
+                "is_last": bool(last_uin and u == last_uin),
+                "last_login": float(sav.get("last_login") or 0),
+            })
+        items.sort(key=lambda a: (
+            0 if a["online"] else 1,
+            0 if a["is_quick_login"] else 1,
+            -(a["last_login"] or 0),
+        ))
+        return {
+            "ok": True, "running": running, "logged_in": is_login, "current_uin": cur_uin,
+            "last_uin": last_uin, "default_uin": default_uin, "accounts": items,
+        }
+
+    def _kill_napcat_process(self, wait_sec=10):
+        """精确杀掉监听 NapCat WebUI 端口的 node.exe 进程树（不误伤其它 node），用于跨账号切换重启。"""
+        info = self.napcat_webui_info()
+        host, port = info["host"], info["port"]
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        pids = set()
+        try:
+            cp = subprocess.run(["netstat", "-ano"], capture_output=True, creationflags=no_window, timeout=8)
+            out = (cp.stdout or b"").decode("gbk", errors="ignore")
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
+                    pid_s = parts[-1]
+                    if pid_s.isdigit() and int(pid_s) > 0:
+                        pids.add(pid_s)
+        except Exception:
+            pass
+        for pid in pids:
+            try:
+                tp = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                    capture_output=True, creationflags=no_window, timeout=6)
+                tname = (tp.stdout or b"").decode("gbk", errors="ignore").lower()
+                if "node" not in tname:
+                    continue
+                subprocess.run(["taskkill", "/PID", pid, "/T", "/F"],
+                               capture_output=True, creationflags=no_window, timeout=10)
+            except Exception:
+                pass
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            if not self._tcp_open(host, port, timeout=0.6):
+                break
+            time.sleep(0.4)
+        self._webui_cred = ""
+        self._last_napcat_spawn = 0.0
+        return True
+
+    def _sync_directory_retry(self, attempts=6, timeout=10):
+        last_err = None
+        for _ in range(attempts):
+            try:
+                return self.sync_directory(timeout=timeout)
+            except Exception as e:
+                last_err = e
+                time.sleep(0.8)
+        raise last_err if last_err else RuntimeError("同步通讯录失败")
+
+    def _submit_set_quick_login(self, target):
+        """在后台守护线程中调用 NapCat SetQuickLogin，结果由外部轮询 CheckLoginStatus 判定。"""
+        def _do():
+            try:
+                self.webui_api("/api/QQLogin/SetQuickLogin", {"uin": str(target)}, timeout=20)
+            except Exception:
+                pass
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _finish_switch_success(self, target, method, fallback_nick=""):
+        # 先切存储上下文（清掉旧账号会话/群好友缓存），再同步目标账号通讯录，彻底避免串号
+        self.remember_uin(target, fallback_nick)
+        try:
+            self.ensure_onebot_provisioned(hot_apply=True, extra_uins=[target])
+        except Exception:
+            pass
+        try:
+            info, groups, friends = self._sync_directory_retry(attempts=6, timeout=10)
+            uin_real = str(info.get("user_id") or target)
+            nick = info.get("nickname", "") or fallback_nick
+            if uin_real != target:
+                raise RuntimeError(f"登录到 {uin_real} 与目标 {target} 不一致")
+            self.remember_uin(uin_real, nick)
+        except Exception as e:
+            return {
+                "ok": True, "logged_in": True, "method": method, "partial": True,
+                "uin": target, "uin_masked": f"{target[:3]}****{target[-3:]}" if len(target) >= 7 else target,
+                "nickname": fallback_nick, "group_count": 0, "friend_count": 0,
+                "sessions": self.public_sessions(),
+                "warning": f"已登录但同步通讯录暂时失败：{e}（稍后输 /login 重试）",
+            }
+        return {
+            "ok": True, "logged_in": True, "method": method,
+            "uin": uin_real, "uin_masked": f"{uin_real[:3]}****{uin_real[-3:]}" if len(uin_real) >= 7 else uin_real,
+            "nickname": info.get("nickname", ""), "group_count": len(groups), "friend_count": len(friends),
+            "sessions": self.public_sessions(),
+        }
+
+    def switch_to_account(self, uin, wait_sec=35):
+        """免扫码切换/登录指定 QQ 账号（无需二维码）：
+        - 已是目标账号在线：直接复用并同步；
+        - 当前未登录：直接 SetQuickLogin 免扫码登录；
+        - 当前已登录别的 QQ：先验证目标号有免扫码资格（没有则不碰当前在线状态），
+          再无窗口重启 NapCat（携带 -q 目标号）完成免扫码切换。"""
+        with self._switch_lock:
+            target = str(uin or "").strip()
+            if not target or not target.isdigit():
+                return {"ok": False, "logged_in": False, "reason": "bad_uin",
+                        "message": "请提供有效的 QQ 号（纯数字）"}
+            running = self.ensure_napcat_running(20)
+            if not running:
+                return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
+                        "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署"}
+            try:
+                self.ensure_onebot_provisioned(hot_apply=True, extra_uins=[target])
+            except Exception:
+                pass
+
+            try:
+                st = self.check_qq_login_status()
+            except Exception:
+                st = {}
+            is_login = bool(st.get("isLogin"))
+            cur_uin = self._current_logged_uin() if is_login else ""
+
+            quick_map = self._get_quick_login_map()
+            q_nick = (quick_map.get(target) or {}).get("nickName", "")
+
+            if is_login and cur_uin == target:
+                res = self._finish_switch_success(target, "already", q_nick)
+                res["already"] = True
+                return res
+
+            # 非当前在线账号，必须先有免扫码凭证，避免把当前在线号踢掉却登不上新号
+            if target not in quick_map:
+                return {
+                    "ok": False, "logged_in": False, "need_qr": True,
+                    "reason": "not_quick_loginable",
+                    "message": f"账号 {target} 当前不在 QQ 免扫码列表中（可能未在本机登录过或凭证已过期），请扫码登录一次（按 S）",
+                }
+
+            restarted = False
+            if is_login:
+                # 已登录别的账号：NapCat SetQuickLogin 在已登录态会直接拒绝，必须重启进程切号。
+                # 注意：此处不改 webui.json 的 autoLoginAccount，只有真正登录成功后才由 remember_uin 写入，
+                # 避免目标号失败时把下次开机自启也污染成失败账号。
+                self.persist_sessions()
+                try:
+                    self._kill_napcat_process(wait_sec=10)
+                except Exception as e:
+                    return {"ok": False, "logged_in": False, "reason": "restart_failed",
+                            "message": f"切换账号时停止旧 NapCat 失败：{e}"}
+                restarted = True
+                running = self.ensure_napcat_running(wait_sec=25, quick_uin=target)
+                if not running:
+                    return {"ok": False, "logged_in": False, "reason": "restart_failed",
+                            "message": "切换账号后 NapCat 重启超时，请重试或运行 python tui.py --setup-napcat 检查环境"}
+            else:
+                # 未登录状态：后台线程发 SetQuickLogin（QQ 内核冲突时会挂起 promise 不返回 HTTP，不能同步死等），
+                # 主循环统一靠 CheckLoginStatus 的 isLogin / loginError 判断成败，2~5 秒内给出结果。
+                self._submit_set_quick_login(target)
+
+            deadline = time.time() + max(wait_sec, 20)
+            fallback_sent = False
+            start_poll = time.time()
+            last_err = ""
+            while time.time() < deadline:
+                time.sleep(0.8)
+                try:
+                    st = self.check_qq_login_status()
+                    if st.get("isLogin"):
+                        return self._finish_switch_success(target, "switch_restart" if restarted else "quick_login", q_nick)
+                    err_text = str(st.get("loginError") or "")
+                    if "无法重复登录" in err_text or ("已登录" in err_text and "不能重复" in err_text):
+                        mc = re.search(r"当前账号\((\d+)\)", err_text)
+                        cu = mc.group(1) if mc else target
+                        return {
+                            "ok": False, "logged_in": False, "conflict": True, "need_qr": False,
+                            "reason": "account_conflict", "conflict_uin": cu,
+                            "detail": f"目标账号 {cu} 与本机电脑官方 QQ 重复登录冲突，关闭官方 QQ 后重试即可",
+                            "message": "检测到官方QQ已登录, 请关闭",
+                        }
+                    if err_text and st.get("loginPhase") == "waiting_qrcode":
+                        last_err = err_text
+                        if time.time() - start_poll > 6.0 and ("失效" in err_text or "过期" in err_text):
+                            return {"ok": False, "logged_in": False, "need_qr": True,
+                                    "reason": "credential_expired",
+                                    "message": f"该账号免扫码凭证已失效（{err_text}），请换一个号或按 S 扫码重新登录"}
+                except Exception as e:
+                    last_err = str(e)
+                # 重启后 NapCat 内部 -q 快速登录若未触发（例如登录服务初始化时机较晚），用 SetQuickLogin 兜底一次
+                if restarted and not fallback_sent and time.time() - start_poll > 8.0:
+                    fallback_sent = True
+                    self._submit_set_quick_login(target)
+            return {"ok": False, "logged_in": False, "need_qr": True,
+                    "reason": "quick_login_timeout",
+                    "message": f"免扫码登录超时（{last_err or '凭证可能已过期'}），可按 S 扫码登录"}
+
     def try_quick_login(self, uin=None, wait_sec=15):
-        """尝试免扫码快速登录上次账号；返回 dict 说明成功或失败原因。"""
+        """免扫码快速登录：指定 uin 时直接切换/登录该账号；不传时恢复默认账号或最近登录账号。"""
+        target = str(uin or self.default_uin or self.last_uin or "").strip()
+        if uin:
+            return self.switch_to_account(target, wait_sec=max(wait_sec, 30))
+
         running = self.ensure_napcat_running(15)
         if not running:
             return {"ok": False, "logged_in": False, "reason": "napcat_not_running",
                     "message": "NapCat 未能启动或未安装：可先运行 python setup_napcat.py 一键部署，或在 config.local.json 中设置 napcat_dir"}
-        target = str(uin or self.last_uin or "").strip()
-
-        # 已登录快速通道
+        # 无参自动登录：如果当前已经有任意账号在线，直接复用当前在线账号（不重启打断）
         try:
             st = self.check_qq_login_status()
             if st.get("isLogin"):
-                try:
-                    info_j = self.call_onebot("/get_login_info", {})
-                    cur_uin = str((info_j.get("data") or {}).get("user_id") or target)
-                except Exception:
-                    cur_uin = target
+                cur_uin = self._current_logged_uin() or target
                 if cur_uin:
                     self.remember_uin(cur_uin)
                 try:
@@ -997,37 +1443,10 @@ class BridgeState:
                     return {"ok": True, "logged_in": True, "already": True, "method": "already"}
         except Exception:
             pass
-
         if not target:
             return {"ok": False, "logged_in": False, "reason": "no_saved_account",
                     "message": "还没有保存过登录账号，请扫码一次（之后会记住并自动登录）"}
-
-        self.set_napcat_auto_login(target)
-        try:
-            rj = self.webui_api("/api/QQLogin/SetQuickLogin", {"uin": target})
-            if not rj or rj.get("code") != 0:
-                msg = (rj or {}).get("message") or "快速登录失败"
-                return {"ok": False, "logged_in": False, "reason": "quick_login_rejected",
-                        "message": f"上次账号 {target[:3]}**** 免扫码登录失败（{msg}），请扫码"}
-        except Exception as e:
-            return {"ok": False, "logged_in": False, "reason": "quick_login_error",
-                    "message": f"调用快速登录接口异常：{e}"}
-
-        deadline = time.time() + wait_sec
-        while time.time() < deadline:
-            time.sleep(0.6)
-            try:
-                st = self.check_qq_login_status()
-                if st.get("isLogin"):
-                    info, groups, friends = self.sync_directory()
-                    self.remember_uin(str(info.get("user_id") or target))
-                    return {"ok": True, "logged_in": True, "method": "quick_login",
-                            "nickname": info.get("nickname", ""),
-                            "group_count": len(groups), "friend_count": len(friends)}
-            except Exception:
-                pass
-        return {"ok": False, "logged_in": False, "reason": "quick_login_timeout",
-                "message": "免扫码登录超时（登录态可能已过期），请扫码"}
+        return self.switch_to_account(target, wait_sec=max(wait_sec, 20))
 
     def _tcp_open(self, host, port, timeout=1.2):
         try:
@@ -1061,7 +1480,7 @@ class BridgeState:
         p = os.path.join(nd, "cache", "qrcode.png")
         return p if os.path.exists(p) else ""
 
-    def webui_api(self, endpoint, payload=None):
+    def webui_api(self, endpoint, payload=None, timeout=10):
         info = self.napcat_webui_info()
         token = info.get("token", "")
         if not token:
@@ -1083,13 +1502,13 @@ class BridgeState:
             "Content-Type": "application/json", "Authorization": "Bearer " + cred
         }, method="POST")
         try:
-            with LOCAL_OPENER.open(req, timeout=10) as r:
+            with LOCAL_OPENER.open(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             self._webui_cred = ""
             raise RuntimeError(f"WebUI API HTTP {e.code}")
 
-    def ensure_onebot_provisioned(self, hot_apply=True):
+    def ensure_onebot_provisioned(self, hot_apply=True, extra_uins=None):
         """跨机器自适配 OneBot 11 网络配置：
         - 自动写 onebot11.json（及已存在的 onebot11_<uin>.json）和 .env，保证冷启动/首登后 HTTP 3000 与上报回调可用；
         - 若 NapCat 已登录且 WebUI 在线，先 GetConfig 对比，有差异才 SetConfig 热生效（幂等，不重启 NapCat、不闪断连接）。"""
@@ -1110,7 +1529,7 @@ class BridgeState:
         token = self.cfg.get("onebot_access_token", "") or ""
 
         try:
-            provision_onebot_config_files(napcat_home, http_port, callback_url, token)
+            provision_onebot_config_files(napcat_home, http_port, callback_url, token, extra_uins=extra_uins)
         except Exception as e:
             return {"ok": False, "installed": True, "hot_applied": False, "error": f"写配置文件失败: {e}"}
 
@@ -1132,7 +1551,7 @@ class BridgeState:
         return {"ok": True, "installed": True, "hot_applied": hot_applied,
                 "http_port": http_port, "callback_url": callback_url, "napcat_dir": napcat_home}
 
-    def ensure_napcat_running(self, wait_sec=20):
+    def ensure_napcat_running(self, wait_sec=20, quick_uin=""):
         # 全局串行化启动，防止启动期多个后台线程同时拉起多个 index.js
         with NAPCAT_START_LOCK:
             # 先自适配目录与 OneBot 网络配置（幂等；已配好时不触发热重载）
@@ -1159,7 +1578,10 @@ class BridgeState:
                     # 禁止 NapCat 多进程 fork Worker（fork 子进程在无控制台父进程下会被 Windows 弹出可见终端窗口）
                     env["NAPCAT_DISABLE_MULTI_PROCESS"] = "1"
                     env["NAPCAT_DISABLE_MULTIPROCESSING"] = "1"
-                    subprocess.Popen([node_exe, index_js], cwd=node_dir, creationflags=flags,
+                    cmd = [node_exe, index_js]
+                    if quick_uin and str(quick_uin).isdigit():
+                        cmd += ["-q", str(quick_uin)]
+                    subprocess.Popen(cmd, cwd=node_dir, creationflags=flags,
                                      stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, close_fds=True, env=env)
                     self._last_napcat_spawn = time.time()
                 except Exception:
@@ -1789,6 +2211,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/login":
             action = body.get("action", "login")
+            if action in ("accounts", "list_accounts"):
+                try:
+                    self._send_json(STATE.list_login_accounts())
+                except Exception as e:
+                    self._send_json({"ok": False, "error": str(e), "accounts": []})
+                return
+            if action == "switch":
+                res = STATE.switch_to_account(str(body.get("uin") or ""), wait_sec=int(body.get("wait_sec", 35)))
+                self._send_json(res)
+                return
+            if action == "set_default":
+                res = STATE.set_default_account(str(body.get("uin") or ""))
+                self._send_json(res)
+                return
             if action == "auto_login":
                 res = STATE.try_quick_login(uin=body.get("uin"), wait_sec=int(body.get("wait_sec", 15)))
                 if res.get("logged_in") or res.get("ok"):
@@ -1873,6 +2309,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 prov = STATE.ensure_onebot_provisioned(hot_apply=True)
+                # 先拿到当前登录 uin 并切换本地存储上下文，再同步通讯录，避免串号到上一账号的存档
+                try:
+                    pre = STATE.call_onebot("/get_login_info", {}, timeout=5).get("data") or {}
+                    if pre.get("user_id"):
+                        STATE.remember_uin(str(pre["user_id"]), pre.get("nickname", ""))
+                except Exception:
+                    pass
                 info, groups, friends = None, None, None
                 last_sync_err = None
                 for _attempt in range(4):
@@ -1887,7 +2330,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise last_sync_err
                 uin = str(info.get("user_id", ""))
                 if uin:
-                    STATE.remember_uin(uin)
+                    STATE.remember_uin(uin, info.get("nickname", ""))
                 masked = uin[:3] + "****" + uin[-3:] if len(uin) >= 7 else uin
                 self._send_json({
                     "ok": True, "logged_in": True,
@@ -2090,11 +2533,11 @@ def main():
 
     if cfg.get("fake_log_enabled", False):
         STATE.start_ambient_worker()
-    if cfg.get("auto_login_on_start", True) and STATE.last_uin:
+    if cfg.get("auto_login_on_start", True) and (STATE.default_uin or STATE.last_uin):
         def _boot_auto_login():
             try:
                 time.sleep(1.5)
-                r = STATE.try_quick_login(wait_sec=12)
+                r = STATE.try_quick_login(uin=None, wait_sec=15)
                 if r.get("logged_in"):
                     STATE.ensure_onebot_provisioned(hot_apply=True)
                     print("[fish-man] 已免扫码自动恢复上次 QQ 登录并同步通讯录。")

@@ -68,6 +68,7 @@ VT_KEY_MAP = {
 FAKE_HELP = [
     "[help] 直接打字 + 回车 = 发消息；本地指令：",
     "  Tab 或 /ls   会话管理器（按最近活跃排序，未读行黄色高亮显示未读数/预览；↑↓移动、打字搜群、回车进入）",
+    "  /qr          账号选择面板（免扫码切换/登录多账号，N/S 扫码新号）；/qr scan 直接扫码；/qr QQ号 直登",
     "  /login       检查登录并同步群列表与好友列表；/webui 打开 NapCat 扫码登录页",
     "  /g 关键词 消息  用群名关键词切群发消息（如 /g 摸鱼 今晚走吗），也支持群号；/p 关键词 消息 私聊",
     "  Esc          老板警戒态（假 CMD 伪装，敲命令只回假结果；输 exit 或暗号 moyu 或 Ctrl+\\ 返回聊天）",
@@ -101,7 +102,7 @@ CMD_CATALOG = [
     ("/recall", "", "撤回本工具刚发出的上一条消息", False, ()),
     ("/pin", "[关键词]", "置顶/取消置顶当前或指定会话", False, ()),
     ("/login", "", "登录检查并同步群列表与好友列表", False, ()),
-    ("/qr", "[force]", "终端内扫码登录（默认先试免扫码恢复）", False, ()),
+    ("/qr", "[scan|序号|QQ号]", "选择已存账号免扫码登录（多账号切换）；scan 扫码", False, ("/account", "/acc")),
     ("/scene", "[log|sql|dl|err|ws|test]", "切换聊天行伪装载体（默认 log 同模板）", False, ()),
     ("/help", "", "查看全部指令与老板键说明", False, ("/h",)),
     ("/u", "[群号/QQ号]", "无参切下一个会话，带号码跳转到指定会话", True, ()),
@@ -257,6 +258,12 @@ class TerminalUI:
         self.qr_refresh_requested = False
         self.qr_try_auto = False
         self.auto_login_tried = False
+        self.acct_items = []
+        self.acct_sel = 0
+        self.acct_msg = ""
+        self.acct_loading = False
+        self.acct_busy = False
+        self.acct_meta = {}
         self.cwd = os.getcwd().replace("/", "\\")
         self.unlock_code = "moyu"
         self.page_title = "pytest - test session"
@@ -693,6 +700,280 @@ class TerminalUI:
         self.wipe_screen(self.fake_boot_lines())
         self.draw_bottom(force=True)
 
+    # ---------- 多账号选择与免扫码切换（/qr 默认入口） ----------
+    def enter_acct_mode(self):
+        """打开账号选择面板（需在 self.lock 内或外部均可，内部自行加锁绘制）。"""
+        with self.lock:
+            self.mode = "acct"
+            self.acct_msg = "正在读取本地已存账号与 QQ 免扫码快速登录列表..."
+            self.acct_loading = True
+            self.acct_busy = False
+            sys.stdout.write("\x1b[r\x1b[2J\x1b[H\x1b[?25l")
+            sys.stdout.flush()
+            self.draw_acct_screen()
+        threading.Thread(target=self._fetch_accounts_worker, daemon=True).start()
+
+    def exit_acct_mode(self, msg_lines=None):
+        self.mode = "normal"
+        self.acct_busy = False
+        self.acct_loading = False
+        self.inp.clear()
+        sys.stdout.write("\x1b[r\x1b[?25h")
+        self.cols, self.rows = self.size()
+        sys.stdout.write(f"\x1b[r\x1b[1;{self.region_top()}r")
+        self.wipe_screen(self.fake_boot_lines())
+        if msg_lines:
+            self.write_lines(msg_lines)
+        self.draw_bottom(force=True)
+
+    def draw_acct_screen(self):
+        # 需在 self.lock 内调用；绝对行定位，永不折行
+        cols, rows = self.size()
+        cols = max(40, cols)
+        rows = max(8, rows)
+        max_w = max(20, cols - 2)
+        out = ["\x1b[r\x1b[?25l\x1b[2J\x1b[H"]
+
+        title = clip_w("  [选择登录账号] 免扫码切换/登录（每个账号独立会话列表与历史存档）", max_w)
+        out.append("\x1b[1;1H\x1b[97m" + title + RESET + "\x1b[K")
+
+        meta = self.acct_meta or {}
+        cur_uin = meta.get("current_uin") or ""
+        if meta.get("logged_in") and cur_uin:
+            online_line = f"当前在线 QQ: {cur_uin}" + ("   （切换其它在线账号时 NapCat 会自动重启一次）" if any(it.get("online") for it in self.acct_items) else "")
+        else:
+            online_line = "当前 QQ 状态: 未登录（直接选一个有「免扫码」标记的账号回车即可登录）"
+        out.append("\x1b[2;1H\x1b[90m" + clip_w(online_line, max_w) + RESET + "\x1b[K")
+
+        max_rows = max(1, rows - 4)
+        total = len(self.acct_items)
+        if total > 0:
+            self.acct_sel = max(0, min(self.acct_sel, total - 1))
+        start = max(0, min(self.acct_sel - max_rows // 2, max(0, total - max_rows)))
+        window = self.acct_items[start:start + max_rows]
+
+        for r in range(3, 3 + max_rows):
+            out.append(f"\x1b[{r};1H\x1b[0m\x1b[K")
+
+        if not window:
+            empty_txt = "  正在加载账号..." if self.acct_loading else "  （暂无账号。按 S 扫码登录第一个 QQ，登录成功后会自动记住并出现在这里。）"
+            out.append("\x1b[3;1H\x1b[90m" + clip_w(empty_txt, max_w) + RESET)
+        else:
+            for i, it in enumerate(window):
+                real_i = start + i
+                r = 3 + i
+                uin = str(it.get("uin", ""))
+                nick = it.get("nickname") or "(昵称登录后显示)"
+                tags = []
+                if it.get("online"):
+                    tags.append("<当前在线>")
+                tags.append("[免扫码可用]" if it.get("is_quick_login") else "[需扫码]")
+                if it.get("is_default"):
+                    tags.append("[默认]")
+                lt = it.get("last_login") or 0
+                lt_s = time.strftime("%m-%d %H:%M", time.localtime(lt)) if lt else ""
+                line = f"{nick}  QQ:{uin}  " + " ".join(tags) + (f"  最近:{lt_s}" if lt_s else "")
+                prefix = f"[{real_i + 1}] "
+                if real_i == self.acct_sel:
+                    bar = clip_w("> " + prefix + line, max_w)
+                    pad = " " * max(0, max_w - text_w(bar))
+                    color = "\x1b[92m" if it.get("is_quick_login") else "\x1b[93m"
+                    out.append(f"\x1b[{r};1H{color}\x1b[7m" + bar + pad + RESET)
+                else:
+                    body = "  " + clip_w(prefix + line, max_w - 2)
+                    color = "\x1b[92m" if it.get("online") else ("\x1b[0m" if it.get("is_quick_login") else "\x1b[90m")
+                    out.append(f"\x1b[{r};1H{color}" + body + "\x1b[K")
+
+        sep_r = rows - 2
+        msg_color = "\x1b[93m"
+        out.append(f"\x1b[{sep_r};1H\x1b[0m\x1b[K" + msg_color + clip_w("  " + (self.acct_msg or "就绪"), max_w - 1) + RESET)
+        foot = "↑↓ 选择  Enter/数字1-9 免扫码登录  [S] 扫码新号/失效号  [D] 设默认自动登录  [R] 刷新  [Esc] 返回"
+        out.append(f"\x1b[{rows};1H\x1b[90m" + clip_w(foot, max_w) + RESET + "\x1b[K")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+    def handle_acct_key(self, ch):
+        """只更新本地状态并画图，返回需要锁外执行的动作字符串或 None。"""
+        if self.acct_busy:
+            return None
+        if ch == "<UP>" or ch == "<SHIFT_TAB>":
+            if self.acct_items:
+                self.acct_sel = (self.acct_sel - 1) % len(self.acct_items)
+            self.draw_acct_screen()
+            return None
+        if ch in ("<DOWN>", "\t"):
+            if self.acct_items:
+                self.acct_sel = (self.acct_sel + 1) % len(self.acct_items)
+            self.draw_acct_screen()
+            return None
+        if ch in ("\x1b", "\x1c"):
+            self.exit_acct_mode()
+            return None
+        if ch == "\x03":
+            self.stop_event.set()
+            return None
+        if ch in ("r", "R"):
+            self.acct_loading = True
+            self.acct_msg = "正在刷新账号与免扫码状态..."
+            self.draw_acct_screen()
+            return "acct_refresh"
+        if ch in ("s", "S", "n", "N"):
+            self.enter_qr_mode(try_auto=False)
+            return None
+        if ch in ("d", "D"):
+            if self.acct_items:
+                it = self.acct_items[min(self.acct_sel, len(self.acct_items) - 1)]
+                return f"acct_default:{it['uin']}"
+            return None
+        if ch in ("\r", "\n"):
+            if self.acct_items:
+                it = self.acct_items[min(self.acct_sel, len(self.acct_items) - 1)]
+                return f"acct_switch:{it['uin']}"
+            return "acct_scan"
+        if ch in "123456789" and len(ch) == 1:
+            idx = int(ch) - 1
+            if idx < len(self.acct_items):
+                self.acct_sel = idx
+                it = self.acct_items[idx]
+                return f"acct_switch:{it['uin']}"
+            return None
+        return None
+
+    def _fetch_accounts_worker(self):
+        try:
+            r = self.http_post("/api/login", {"action": "accounts"}, timeout=30)
+            with self.lock:
+                self.acct_items = r.get("accounts") or []
+                self.acct_meta = r
+                self.acct_loading = False
+                if 0 <= self.acct_sel < len(self.acct_items):
+                    pass
+                else:
+                    # 默认优先定位最近/默认的非当前在线账号，方便直接一键切换
+                    pick = 0
+                    for i, it in enumerate(self.acct_items):
+                        if not it.get("online") and it.get("is_quick_login"):
+                            pick = i
+                            break
+                    self.acct_sel = pick
+                qn = sum(1 for x in self.acct_items if x.get("is_quick_login"))
+                self.acct_msg = f"共 {len(self.acct_items)} 个账号，其中 {qn} 个可直接免扫码登录。选中后按 Enter。"
+                if self.mode == "acct":
+                    self.draw_acct_screen()
+        except Exception as e:
+            with self.lock:
+                self.acct_loading = False
+                self.acct_msg = f"获取账号列表失败：{str(e)[:50]}（按 R 重试，Esc 返回）"
+                if self.mode == "acct":
+                    self.draw_acct_screen()
+
+    def _set_default_account_action(self, uin):
+        try:
+            r = self.http_post("/api/login", {"action": "set_default", "uin": uin}, timeout=10)
+            with self.lock:
+                for it in self.acct_items:
+                    it["is_default"] = (str(it.get("uin")) == str(uin))
+                self.acct_msg = f"已把 {uin} 设为默认自动登录账号（下次启动/无参恢复优先登录它）" if r.get("ok") else f"设置失败：{r.get('message', '')}"
+                if self.mode == "acct":
+                    self.draw_acct_screen()
+        except Exception as e:
+            with self.lock:
+                self.acct_msg = f"设置默认账号失败：{str(e)[:40]}"
+                if self.mode == "acct":
+                    self.draw_acct_screen()
+
+    def _start_acct_switch(self, uin):
+        with self.lock:
+            if self.acct_busy:
+                return
+            self.acct_busy = True
+            it = next((x for x in self.acct_items if str(x.get("uin")) == str(uin)), None)
+            label = f"{it.get('nickname') or ''} ({uin})" if it else str(uin)
+            self.acct_msg = f"正在免扫码登录 {label}（若当前有其它号在线会自动无窗口重启 NapCat，请稍候约 10~25 秒）..."
+            self.draw_acct_screen()
+        threading.Thread(target=self._switch_account_worker, args=(str(uin), True), daemon=True).start()
+
+    def _switch_account_worker(self, uin, from_acct_ui):
+        try:
+            r = self.http_post("/api/login", {"action": "switch", "uin": uin, "wait_sec": 35}, timeout=70)
+        except Exception as e:
+            r = {"ok": False, "logged_in": False, "message": f"请求本地后端超时或失败：{e}"}
+        if r.get("logged_in"):
+            try:
+                b = self.http_get("/api/bootstrap", timeout=8)
+            except Exception:
+                b = {}
+            with self.lock:
+                self.sessions = b.get("sessions", r.get("sessions") or self.sessions)
+                self.last_seq = b.get("last_seq", self.last_seq)
+                self.last_amb = b.get("last_amb", self.last_amb)
+                self.unread = {}
+                self.picker_sel = 0
+                self.picker_filter = ""
+                self.active_session = self.sessions[0]["index"] if self.sessions else -1
+                nick = r.get("nickname", "")
+                um = r.get("uin_masked", uin)
+                if r.get("already"):
+                    msg = f"当前已是该账号在线：{nick} ({um})，已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友。"
+                else:
+                    msg = f"免扫码登录成功：{nick} ({um})！已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友，会话与历史已切到该账号独立存档。"
+                if r.get("warning"):
+                    msg += "（提示：" + r["warning"] + "）"
+                msg += " 按 Tab 选会话即可聊天。"
+                lines = [{"kind": "green", "text": "[login] " + msg}]
+                if from_acct_ui and self.mode == "acct":
+                    self.exit_acct_mode(lines)
+                else:
+                    self.wipe_screen(self.fake_boot_lines())
+                    self.write_lines(lines, force=True)
+                    self.draw_bottom(force=True)
+        else:
+            msg = r.get("message") or r.get("error") or "免扫码登录失败"
+            if r.get("need_qr") and not r.get("conflict"):
+                msg += "（可在账号面板按 S 扫码，或输 /qr scan 扫码）"
+            with self.lock:
+                self.acct_busy = False
+                self.acct_msg = msg
+                if from_acct_ui and self.mode == "acct":
+                    self.draw_acct_screen()
+                else:
+                    self.write_lines([{"kind": "yellow", "text": f"[login] {msg}"}], force=True)
+                    self.draw_bottom(force=True)
+
+    def _direct_switch_worker(self, uin):
+        self._switch_account_worker(str(uin), False)
+
+    def _resolve_acct_index(self, idx_s):
+        """把 /qr 2 中的 1-based 序号解析成 QQ 号（拉一次账号列表）。"""
+        try:
+            r = self.http_post("/api/login", {"action": "accounts"}, timeout=20)
+            items = r.get("accounts") or []
+            i = int(idx_s) - 1
+            if 0 <= i < len(items):
+                return str(items[i].get("uin") or "")
+        except Exception:
+            pass
+        return ""
+
+    def _print_accounts_inline(self):
+        try:
+            r = self.http_post("/api/login", {"action": "accounts"}, timeout=25)
+            items = r.get("accounts") or []
+            lines = [{"kind": "dim", "text": f"[login] 已存账号 {len(items)} 个（/qr 打开可交互选号面板，/qr 序号 或 /qr QQ号 直接免扫码登录）："}]
+            for i, it in enumerate(items):
+                tags = []
+                if it.get("online"):
+                    tags.append("<当前在线>")
+                tags.append("[免扫码]" if it.get("is_quick_login") else "[需扫码]")
+                if it.get("is_default"):
+                    tags.append("[默认]")
+                lines.append({"kind": "plain", "text": f"  {i + 1}. {it.get('nickname') or '未命名'} ({it.get('uin')}) {' '.join(tags)}"})
+            if not items:
+                lines.append({"kind": "yellow", "text": "  暂无保存账号，输 /qr 后按 S 扫码添加第一个账号。"})
+            self.write_lines(lines, force=True)
+        except Exception as e:
+            self.write_lines([{"kind": "red", "text": f"[login] 获取账号列表失败：{e}"}], force=True)
+
     # ---------- 终端内嵌二维码登录 ----------
     def enter_qr_mode(self, try_auto=True):
         self.mode = "qr"
@@ -727,7 +1008,7 @@ class TerminalUI:
         sep_row = max(2, rows - 2)
         status = self.qr_status_text[:cols - 3]
         out.append(f"\x1b[{sep_row};1H\x1b[K\x1b[93m  状态: {status}" + RESET)
-        out.append(f"\x1b[{rows};1H\x1b[K\x1b[90m  [R] 换一张新二维码    [Esc] 退出扫码返回聊天    （全程在终端内，不弹窗）" + RESET)
+        out.append(f"\x1b[{rows};1H\x1b[K\x1b[90m" + clip_w("  [R] 换新二维码   [A] 账号列表/免扫码选号   [Esc] 退出返回聊天", cols - 1) + RESET)
         sys.stdout.write("".join(out))
         sys.stdout.flush()
 
@@ -770,7 +1051,7 @@ class TerminalUI:
                 if self.active_session < 0 and self.sessions:
                     self.active_session = self.sessions[0]["index"]
             if r.get("ok"):
-                msg = f"扫码登录成功！已登录 {r.get('nickname', '')} ({r.get('uin_masked', '')})，已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友。按 Tab 选择会话开始聊天。"
+                msg = f"扫码登录成功！已登录 {r.get('nickname', '')} ({r.get('uin_masked', '')})，已同步 {r.get('group_count', 0)} 个群、{r.get('friend_count', 0)} 个好友。该账号已记入免扫码列表，下次 /qr 可直接选号登录。按 Tab 选择会话。"
                 lines = [{"kind": "green", "text": "[login] " + msg}]
             else:
                 lines = [{"kind": "yellow", "text": f"[login] 已登录成功，但同步通讯录失败：{r.get('error', '')}（稍后输 /login 重试）"}]
@@ -1119,10 +1400,26 @@ class TerminalUI:
             except Exception:
                 pass
             return
-        if cmd == "/qr":
-            force_qr = len(parts) >= 2 and parts[1].lower() in ("force", "qr", "code", "scan")
+        if cmd in ("/qr", "/account", "/acc"):
+            arg1 = parts[1].strip() if len(parts) >= 2 else ""
+            low = arg1.lower()
+            if cmd == "/qr" and low in ("force", "qr", "code", "scan", "s"):
+                with self.lock:
+                    self.enter_qr_mode(try_auto=False)
+                return
+            if cmd == "/qr" and low == "list":
+                self._print_accounts_inline()
+                return
+            if cmd == "/qr" and arg1.isdigit():
+                uin_direct = arg1 if len(arg1) >= 5 else self._resolve_acct_index(arg1)
+                if not uin_direct:
+                    self.write_lines([{"kind": "yellow", "text": f"[login] 未找到序号 {arg1} 对应的已存账号，请先输 /qr 查看列表"}], force=True)
+                    return
+                self.write_lines([{"kind": "dim", "text": f"[login] 正在免扫码切换/登录账号 {uin_direct}（若需从其它账号切号会自动重启 NapCat，约 10~25 秒）..."}], force=True)
+                threading.Thread(target=self._direct_switch_worker, args=(uin_direct,), daemon=True).start()
+                return
             with self.lock:
-                self.enter_qr_mode(try_auto=not force_qr)
+                self.enter_acct_mode()
             return
         if cmd == "/auto":
             cur = getattr(self, "auto_bg", False)
@@ -1529,6 +1826,8 @@ class TerminalUI:
                     return
                 if ch in ("\x1b", "q", "Q"):
                     self.exit_qr_mode()
+                elif ch in ("a", "A"):
+                    self.enter_acct_mode()
                 elif ch in ("r", "R", "\r", " "):
                     self.qr_try_auto = False
                     self.qr_refresh_requested = True
@@ -1538,8 +1837,13 @@ class TerminalUI:
                     self.exit_qr_mode()
                 return
 
+            # ---- 多账号选择界面 ----
+            if self.mode == "acct":
+                action = self.handle_acct_key(ch)
+                arg = action
+
             # ---- 会话选择器界面 ----
-            if self.mode == "picker":
+            elif self.mode == "picker":
                 action = self.handle_picker_key(ch)
                 arg = action
 
@@ -1693,6 +1997,15 @@ class TerminalUI:
                 threading.Thread(target=self._refresh_picker_async, args=(True,), daemon=True).start()
             elif action == "load_history":
                 self.load_history_lines()
+            elif action == "acct_refresh":
+                threading.Thread(target=self._fetch_accounts_worker, daemon=True).start()
+            elif action == "acct_scan":
+                with self.lock:
+                    self.enter_qr_mode(try_auto=False)
+            elif isinstance(action, str) and action.startswith("acct_switch:"):
+                self._start_acct_switch(action.split(":", 1)[1])
+            elif isinstance(action, str) and action.startswith("acct_default:"):
+                self._set_default_account_action(action.split(":", 1)[1])
             elif isinstance(action, str) and action.startswith("picker_add_id:"):
                 qid = int(action.split(":", 1)[1])
                 self.select_target("group", qid)

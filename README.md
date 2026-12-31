@@ -8,7 +8,7 @@
 - **Tab 会话管理器**：`[置顶]` + QQ 最近活跃排序（`/get_recent_contact` 校准并显示活跃时间）、`[未读N]` 与 `[有人@你]` 黄色徽标及预览、打字筛选；`Ctrl+R` 一键同步群/好友。
 - **本地 SQLite 历史存档**：收发消息自动落盘合并远端缓存；**群友撤回原话保留并标「已撤回」**；支持 `/search` 全文搜索、自动清理与 WAL 收缩。
 - **被 @ 提醒与表情**：被 `@` 时上方多出黄色 `WARN` 日志提醒；直接发 Unicode emoji，支持 `/face` 发 244 种 QQ 原生小黄脸、收表情自动映射 emoji。
-- **登录与老板键**：终端内直接扫码（`/qr`）+ 下次启动免扫码恢复；`Esc` 一秒切到假 pytest 报错 + 假 CMD 警戒终端；支持保护群二次确认、`/recall` 撤回、`/status` 健康自检；NapCat 单实例防弹窗。
+- **登录与老板键**：`/qr` 多账号选择面板免扫码切换（各自独立会话与历史存档）+ 终端内扫码（`/qr scan`）；`Esc` 一秒切到假 pytest 报错 + 假 CMD 警戒终端；支持保护群二次确认、`/recall` 撤回、`/status` 健康自检；NapCat 单实例防弹窗。
 
 **English TL;DR:** `fish-man` disguises QQ group/direct chats (via NapCat OneBot 11) as realistic server terminal logs inside VS Code's integrated terminal. Chat bodies stay plain white (4-char nicknames) in the exact same log template as surrounding weighted logs (mostly plain/gray INFO & HTTP access logs, sparse yellow WARN, very rare red ERROR). Features a **Tab session picker** (pinning, activity-order sorting with timestamps, unread and @me badges), **SQLite local archive** (recalled messages keep their original text marked as recalled, full-text `/search`), **terminal-embedded QR login** with auto quick-login recovery, `/` command autocomplete, emoji & native QQ stickers, and a fake-CMD **boss key**. Pure Python stdlib, **zero pip dependencies**.
 
@@ -92,14 +92,17 @@ python tui.py
 - NapCat 未启动时会自动拉起，并关闭了 NapCat 多进程模式（单进程运行，**不会弹出额外空终端窗口**）。
 - 按 `Ctrl+C` 退出 TUI，终端留下一屏干净的 `48 passed` 测试摘要。
 
-### 2. 登录 QQ（自动记忆上次账号）
+### 2. 登录 QQ（多账号选择 + 免扫码切换）
 
-- **已经登录过的 QQ**：启动后会自动尝试免扫码恢复（NapCat `SetQuickLogin`），直到登录凭证过期，无需重新扫码。
-- **首次登录 / 凭证过期**：在 TUI 输入 **`/qr`** 回车：
-  - 会先尝试免扫码恢复上次账号；
-  - 失败后直接在当前**终端里画出黑白二维码**（不弹浏览器、不弹看图软件）。
-  - 手机 QQ 扫码确认后自动检测登录并同步群/好友列表，随后自动切回聊天界面。
-  - `R` 换一张新码，`Esc` 退出扫码界面；`/qr force` 强制跳过免扫码直接出新码（用于换号）。
+- **已经登录过的 QQ**：启动后会自动尝试免扫码恢复默认/最近账号（NapCat `SetQuickLogin`），直到登录凭证过期，无需重新扫码。
+- **`/qr` 账号选择面板（v0.6.0）**：输入 **`/qr`** 回车不再直接弹二维码，而是打开**多账号选择面板**，合并展示本地已保存的账号与 QQ 实时免扫码列表（`GetQuickLoginListNew`）：
+  - 标有 **`[免扫码可用]`** 的账号，选中后按 **`Enter`**（或直接按数字 **`1~9`** 一键选登）即可**免扫码登录/切换，无需扫码**；
+  - 若当前已登录别的 QQ，工具会先检查目标号是否具备免扫码凭证（没有则不踢当前号、直接提示），再**无窗口重启 NapCat（带 `-q 目标QQ`）**自动完成切换；
+  - 面板按键：`↑↓` 选择，`Enter` / 数字 `1-9` 免扫码登录，`S`（或 `N`）进入二维码扫码新账号/失效账号，`D` 把选中账号设为默认自动登录，`R` 刷新列表，`Esc` 返回聊天；
+  - 直接指令：`/qr scan`（同 `/qr force`）直接进终端二维码页；`/qr list` 在聊天流里打印账号清单；`/qr 2`（序号）或 `/qr 123456789`（QQ 号）直接后台免扫码切换；`/account`（或 `/acc`）同 `/qr`。
+  - 扫码页按 `A` 也可随时切回账号选择面板。
+- **多账号分别存储、互不串号**：每个登录成功的 QQ 都会记入 `login_state.json` 的 `accounts`（含昵称、最近登录时间），并拥有各自独立的 `history_<QQ号>.db` 历史存档和 `session_state_<QQ号>.json`（会话列表、置顶、最近活跃摘要）。切换账号时自动关闭旧库、清空旧账号会话/未读/目录缓存并加载目标账号的专属数据，切回时原样恢复。
+- **官方 QQ 占用冲突提示**：如果所选账号正登录在本机电脑版**官方 QQ 客户端**里，QQ 内核会拒绝同号重复登录（扫该号的二维码也会失败）。此时界面会几秒内直接提示 **`检测到官方QQ已登录, 请关闭`**——先关闭电脑官方 QQ 后再点该账号免扫码即可（工具绝不会替你强杀官方 QQ 进程）。
 
 ### 3. 选群 / 私聊，开始摸鱼
 
@@ -207,7 +210,9 @@ python tui.py
 | `F8` / `/tail`（再按一次退出） | 只读全屏日志流（VS Code 中 `F8` 可能被“下一个问题”抢走，推荐 `/tail`） |
 | `F9` / `/scene [名字]` | 切换聊天正文的嵌入载体格式（见下节） |
 | `/auto` | 开关空闲时的自动日志背景流（默认关闭） |
-| `/qr` / `/qr force` | 终端内二维码登录（先自动尝试免扫码）/ 强制出新二维码 |
+| `/qr`（`/account` `/acc`） | 多账号选择面板（Enter 或数字键免扫码选登，S 扫码，D 设默认） |
+| `/qr scan`（`/qr force`） | 直接进终端内二维码页扫码登录新号/失效号（扫码页按 A 返回账号列表） |
+| `/qr list` / `/qr <序号或QQ号>` | 以日志行打印已存账号 / 直接免扫码切换到指定序号或 QQ 号 |
 | `/login` | 检查登录状态并同步全部群聊、好友列表 |
 | `/webui` | 备用：自动带上 token 在浏览器打开 NapCat WebUI |
 | `/emoji`（或 `/em`） | 显示 emoji 速查表与常用 QQ 原生表情编号 |
@@ -258,11 +263,13 @@ python tui.py
 - **防弹窗与单实例**：`server.py` 拉起 NapCat 时串行加锁（防多线程并发重复拉起），并传入 `NAPCAT_DISABLE_MULTI_PROCESS=1` / `NAPCAT_DISABLE_MULTIPROCESSING=1`（`napcat\config\.env` 也已写入同样配置），使 NapCat 以单进程运行，不会 `fork` 出带可见控制台窗口的子进程。
 - 所有本地 HTTP 请求内置 `urllib.request.ProxyHandler({})` 直连回环地址，不受系统代理/VPN 影响。
 
-### 免扫码自动登录（`login_state.json`）
+### 免扫码自动登录与多账号隔离（`login_state.json`）
 
-1. 任何方式登录成功后（含收到 OneBot 事件拿到 `self_id`），自动把 QQ 号写入本地 `login_state.json`，并设置 NapCat `webui.json` 的 `autoLoginAccount` 与 `SetQuickLoginQQ`。
-2. 之后后端启动、TUI 启动、输入 `/qr` 都会优先调用 `SetQuickLogin` 免扫码恢复；`CheckLoginStatus` 确认在线后自动同步通讯录。
-3. 直到 QQ 登录凭证本身过期才需要重新扫码。
+1. 任何方式登录成功后（扫码、快速登录或收到 OneBot 事件拿到 `self_id`），自动把该 QQ 号与昵称写入 `login_state.json` 的 `accounts` 表，并设置 NapCat `webui.json` 的 `autoLoginAccount` 与 `SetQuickLoginQQ`（失败不会提前改写默认号，避免污染下次自启）。兼容旧版仅有 `last_uin` 的文件，自动补齐多账号结构。
+2. `login_state.json` 结构：`last_uin`（最近登录账号）、`default_uin`（在 `/qr` 面板按 `D` 设置的默认自动登录账号，未设置则为空跟随 `last_uin`）、`accounts`（`{QQ号: {uin, nickname, last_login}}`）。
+3. 启动时默认自动恢复 `default_uin`（为空则用 `last_uin`）；手动指定 `uin` 时走 `switch_to_account`：已在线目标号直接复用，未登录直接 `SetQuickLogin`（后台请求 + 轮询 `CheckLoginStatus`），已登录其它号则先验证免扫码资格再干净重启 NapCat 带 `-q <QQ号>` 免扫码登录。
+4. **按账号隔离的本地数据**：当前账号的会话、置顶、未读、群/好友缓存分别对应 `session_state_<QQ号>.json` 与 `history_<QQ号>.db`；首次升级旧版数据时，会把旧 `session_state.json` / `history.db` 无损迁移一份给当时的 `last_uin` 账号，此后新切换的其它账号都从干净存储开始，绝不串号。
+5. 所有运行时账号文件（`login_state.json`、`session_state_*.json`、`history_*.db*`）均已加入 `.gitignore`，不会提交到仓库。
 
 ### 换机器从零部署与跨机器自动适配（v0.5.0）
 
@@ -271,7 +278,7 @@ python tui.py
 ```bash
 python setup_napcat.py   # 若本机已装 NapCat 可跳过
 python tui.py            # 自动拉起后端与 NapCat
-# 进入后在终端输：/qr    # 扫码登录（或自动恢复上次账号）
+# 进入后在终端输：/qr    # 账号选择面板（已有免扫码账号直接选号登录；按 S 扫码新账号）
 ```
 
 程序为跨机器运行内置了以下自动适配（本机专属配置请放在已 gitignore 的 `config.local.json`，不要改 `config.json`）：
@@ -308,7 +315,7 @@ python tui.py            # 自动拉起后端与 NapCat
 | `scenario` | `log` | 默认聊天嵌入模板（`log` 为与日志完全一致的同模板格式） |
 | `boss_unlock_code` | `moyu` | 老板警戒态解除暗号 |
 | `protected_groups` | `[]` | 防误发保护群（群号或群名关键词数组），发送需空回车二次确认 |
-| `history_db` | `history.db` | 本地 SQLite 历史存档文件名（可用 `:memory:` 做测试） |
+| `history_db` | `history.db` | 本地 SQLite 历史存档文件名（识别到登录账号后实际使用同目录 `history_<QQ号>.db` 按账号隔离；`:memory:` 除外） |
 | `history_max_rows` | `50000` | 本地存档最多保留条数（超出滚动删最旧，0 为不限） |
 | `history_max_days` | `30` | 本地存档最多保留天数（超出滚动清理，0 为不限） |
 | `context_lines` | `true` | 是否在实时对话前后穿插真实日志 |

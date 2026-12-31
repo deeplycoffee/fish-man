@@ -11,7 +11,9 @@ server.log
 *.log
 login_state.json
 session_state.json
+session_state_*.json
 history.db*
+history_*.db*
 config.local.json
 /NapCat/
 *.miora
