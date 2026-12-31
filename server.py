@@ -377,6 +377,8 @@ class BridgeState:
         self.account_uin = ""     # 当前内存会话/历史存档所属的 QQ 号
         self._switch_lock = threading.RLock()  # 串行化账号切换，防并发切号互踩
         self.last_uin = self._load_last_uin()
+        if self.last_uin and str(self.last_uin).isdigit():
+            self._upsert_account_registry(str(self.last_uin), touch=False)
         self.default_uin = str(self._read_login_state_dict().get("default_uin") or "")
         self.unread_counts = {}   # session_index -> 未读消息数
         self.mention_counts = {}  # session_index -> 被@次数（进入会话即清零）
